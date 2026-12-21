@@ -31,7 +31,8 @@ func New() *Adapter {
 	return &Adapter{}
 }
 
-func (a *Adapter) Name() string { return AgentName }
+func (a *Adapter) Name() string     { return AgentName }
+func (a *Adapter) Mode() agent.Mode { return agent.ModeHookTranscript }
 
 func (a *Adapter) codexDir(opts agent.InstallOptions) (string, error) {
 	if opts.Scope == "project" && opts.ProjectDir != "" {

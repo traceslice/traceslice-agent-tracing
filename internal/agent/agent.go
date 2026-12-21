@@ -7,11 +7,25 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
 )
 
-// InstallOptions controls how an agent hook/config is installed.
+// Mode describes how an agent's traces are collected.
+type Mode string
+
+const (
+	// ModeHookTranscript uses host lifecycle hooks + local transcript parsing (e.g. Codex, Claude Code).
+	ModeHookTranscript Mode = "hook-transcript"
+	// ModeNativeOTel configures the host agent's native runtime OTel plugin/exporter directly (e.g. DeepSeek Harness).
+	ModeNativeOTel Mode = "native-otel"
+)
+
+// InstallOptions controls how an agent hook or native OTel plugin is installed.
 type InstallOptions struct {
-	BinaryPath string
-	Scope      string // "global" (default) or "project"
-	ProjectDir string // used when Scope == "project"
+	BinaryPath     string
+	Scope          string // "global" (default) or "project"
+	ProjectDir     string // used when Scope == "project"
+	Endpoint       string // normalized OTLP /v1/traces endpoint (used by native-otel agents)
+	APIKey         string // TraceSlice write-scope API key (used by native-otel agents)
+	Profile        string // optional agent profile(s), e.g. "web,headless" for dsh
+	CaptureContent bool   // whether native-otel plugins should capture prompt/response content
 }
 
 // InstallResult reports what files were modified and any follow-up hint for the user.
@@ -35,12 +49,19 @@ type HookEvent struct {
 	EventName      string
 }
 
-// Adapter encapsulates all agent-specific installation and transcript parsing logic.
+// Adapter is the common interface implemented by every supported agent.
 type Adapter interface {
 	Name() string
+	Mode() Mode
 	Install(opts InstallOptions) (InstallResult, error)
 	Uninstall(opts InstallOptions) error
 	Check(opts InstallOptions) CheckResult
+}
+
+// TranscriptAdapter is implemented by Paradigm A agents (ModeHookTranscript)
+// that trigger via lifecycle hooks and export by parsing local transcript files.
+type TranscriptAdapter interface {
+	Adapter
 	ParseHookStdin(data []byte) (HookEvent, error)
 	ResolveTranscript(ev HookEvent) (string, error)
 	ParseTranscript(path string) ([]ir.Turn, error)

@@ -25,9 +25,9 @@ type SyncSummary struct {
 	SkippedWindow  int
 }
 
-// RunHook processes a hook invocation from stdin for the given adapter.
+// RunHook processes a hook invocation from stdin for the given transcript adapter.
 // Callers in hook mode should treat errors as fail-open (log locally, exit 0).
-func RunHook(ctx context.Context, ad agent.Adapter, stdin io.Reader, logger *slog.Logger) (SyncSummary, error) {
+func RunHook(ctx context.Context, ad agent.TranscriptAdapter, stdin io.Reader, logger *slog.Logger) (SyncSummary, error) {
 	data, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
 	if err != nil {
 		return SyncSummary{}, fmt.Errorf("read hook stdin: %w", err)
@@ -60,7 +60,7 @@ func RunHook(ctx context.Context, ad agent.Adapter, stdin io.Reader, logger *slo
 // exports new turns via OTLP, and updates the local cursor state.
 func SyncFile(
 	ctx context.Context,
-	ad agent.Adapter,
+	ad agent.TranscriptAdapter,
 	cfg config.Config,
 	transcriptPath string,
 	force bool,
@@ -78,7 +78,7 @@ func SyncFile(
 
 func syncFileWithStore(
 	ctx context.Context,
-	ad agent.Adapter,
+	ad agent.TranscriptAdapter,
 	cfg config.Config,
 	store *state.Store,
 	transcriptPath string,

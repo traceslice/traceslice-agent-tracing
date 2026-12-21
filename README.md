@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Early development — Phase 1 targets **OpenAI Codex** and **Claude Code**.
+> **Status**: Active development — **OpenAI Codex**, **Claude Code**, and **DeepSeek Harness (`dsh`)** are supported.
 
 ## Why?
 
@@ -17,20 +17,20 @@ Modern CLI and desktop AI agents maintain rich multi-turn sessions, tool calls, 
 - **Fail-open & non-blocking** — hooks run fast and exit cleanly on network errors so they never interrupt your terminal workflow.
 - **Deduplication & incremental cursors** — tracks exported turns per session locally to prevent duplicate spans on resume and stay within ingest time windows.
 
-## Planned Agent Support
+## Supported & Planned Agents
 
-| Phase | Agent | Collection Mode |
+| Status | Agent | Collection Mode |
 | --- | --- | --- |
-| Phase 1 | **OpenAI Codex** | Lifecycle Hook + Rollout JSONL transcript |
-| Phase 1 | **Claude Code** | Lifecycle Hook + Session JSONL transcript (plus optional native OTel config) |
-| Phase 2 | **DeepSeek Harness (`dsh`)** | Native OTel plugin configuration |
-| Phase 2 | **WorkBuddy / Qoder / ZCode** | Claude-compatible Lifecycle Hook + local transcript |
-| Phase 3 | **Enterprise HTTP Hook agents** (e.g., QwenWork / Qoder HTTP hooks) | Webhook receiver → OTLP bridge |
+| Supported | **OpenAI Codex** (`codex`) | Lifecycle Hook + Rollout JSONL transcript (`hook-transcript`) |
+| Supported | **Claude Code** (`claude-code`) | Lifecycle Hook + Session JSONL transcript (`hook-transcript`) |
+| Supported | **DeepSeek Harness** (`dsh`) | Native runtime OTel plugin (`@loongsuite/dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
+| Planned | **WorkBuddy / Qoder / ZCode** | Claude-compatible Lifecycle Hook + local transcript |
+| Planned | **Enterprise HTTP Hook agents** (e.g., QwenWork / Qoder HTTP hooks) | Webhook receiver → OTLP bridge |
 
-## Quick Start (Planned CLI)
+## Quick Start
 
 ```bash
-# Connect OpenAI Codex to your TraceSlice project
+# Connect OpenAI Codex
 traceslice-agent-tracing connect codex \
   --endpoint https://<your-traceslice-host>:4318 \
   --api-key <your-write-api-key>
@@ -39,6 +39,12 @@ traceslice-agent-tracing connect codex \
 traceslice-agent-tracing connect claude-code \
   --endpoint https://<your-traceslice-host>:4318 \
   --api-key <your-write-api-key>
+
+# Connect DeepSeek Harness (configures web & headless profiles by default)
+traceslice-agent-tracing connect dsh \
+  --endpoint https://<your-traceslice-host>:4318 \
+  --api-key <your-write-api-key> \
+  --profile web,headless
 
 # Check status and diagnose local setup
 traceslice-agent-tracing doctor

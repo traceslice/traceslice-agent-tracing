@@ -14,6 +14,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dsh"
 	"github.com/traceslice/traceslice-agent-tracing/internal/collector"
 	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/otlp"
@@ -29,6 +30,7 @@ func main() {
 	reg := agent.NewRegistry(
 		codex.New(),
 		claudecode.New(),
+		dsh.New(),
 	)
 
 	if len(os.Args) < 2 {
@@ -108,6 +110,8 @@ func runConnect(reg *agent.Registry, args []string) error {
 	userID := fs.String("user-id", "", "Optional user ID attached to exported spans")
 	tagsFlag := fs.String("tags", "", "Optional comma-separated tags (e.g. team:infra,local)")
 	scope := fs.String("scope", "global", "Hook install scope: global or project")
+	profile := fs.String("profile", "", "Agent profile(s) for profile-based runtimes like dsh (default: web,headless)")
+	captureContent := fs.Bool("capture-content", true, "Capture prompt/response content in native OTel plugins (e.g. dsh)")
 	skipVerify := fs.Bool("skip-verify", false, "Skip live OTLP endpoint connectivity check")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -157,9 +161,13 @@ func runConnect(reg *agent.Registry, args []string) error {
 	}
 
 	res, err := ad.Install(agent.InstallOptions{
-		BinaryPath: binPath,
-		Scope:      *scope,
-		ProjectDir: cwd,
+		BinaryPath:     binPath,
+		Scope:          *scope,
+		ProjectDir:     cwd,
+		Endpoint:       ep,
+		APIKey:         cfg.APIKey,
+		Profile:        *profile,
+		CaptureContent: *captureContent,
 	})
 	if err != nil {
 		return fmt.Errorf("install %s hook: %w", ad.Name(), err)
@@ -208,11 +216,12 @@ func runDisconnect(reg *agent.Registry, args []string) error {
 	}
 	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
 	scope := fs.String("scope", "global", "Hook install scope: global or project")
+	profile := fs.String("profile", "", "Agent profile(s) for profile-based runtimes like dsh (default: web,headless)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	cwd, _ := os.Getwd()
-	if err := ad.Uninstall(agent.InstallOptions{Scope: *scope, ProjectDir: cwd}); err != nil {
+	if err := ad.Uninstall(agent.InstallOptions{Scope: *scope, ProjectDir: cwd, Profile: *profile}); err != nil {
 		return err
 	}
 
@@ -238,7 +247,12 @@ func runHookFailOpen(reg *agent.Registry, args []string) {
 		logger.Warn("hook invoked for unknown agent", "agent", args[0], "err", err)
 		return
 	}
-	if _, err := collector.RunHook(context.Background(), ad, os.Stdin, logger); err != nil {
+	ta, ok := ad.(agent.TranscriptAdapter)
+	if !ok {
+		logger.Info("agent uses native OTel mode; hook invocation ignored", "agent", ad.Name())
+		return
+	}
+	if _, err := collector.RunHook(context.Background(), ta, os.Stdin, logger); err != nil {
 		logger.Warn("hook export failed (fail-open)", "agent", ad.Name(), "err", err)
 	}
 }
@@ -250,6 +264,10 @@ func runSync(reg *agent.Registry, args []string) error {
 	ad, err := reg.Get(args[0])
 	if err != nil {
 		return err
+	}
+	ta, ok := ad.(agent.TranscriptAdapter)
+	if !ok {
+		return fmt.Errorf("agent %q uses %s mode and exports directly via runtime OTel plugin (manual transcript sync is not applicable)", ad.Name(), ad.Mode())
 	}
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to local transcript JSONL file (optional: auto-resolves latest if omitted)")
@@ -266,14 +284,14 @@ func runSync(reg *agent.Registry, args []string) error {
 
 	target := strings.TrimSpace(*filePath)
 	if target == "" {
-		target, err = ad.ResolveTranscript(agent.HookEvent{CWD: cwd})
+		target, err = ta.ResolveTranscript(agent.HookEvent{CWD: cwd})
 		if err != nil {
 			return err
 		}
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	summary, err := collector.SyncFile(context.Background(), ad, cfg, target, *force, logger)
+	summary, err := collector.SyncFile(context.Background(), ta, cfg, target, *force, logger)
 	if err != nil {
 		return err
 	}
@@ -311,10 +329,10 @@ func runStatus(reg *agent.Registry) error {
 		if chk.Installed {
 			mark = "✓"
 		}
-		extra := ""
-		if store != nil {
+		extra := fmt.Sprintf(" [%s]", ad.Mode())
+		if ad.Mode() == agent.ModeHookTranscript && store != nil {
 			if st, err := store.Load(name); err == nil {
-				extra = fmt.Sprintf(" | exported=%d", st.TotalExport)
+				extra += fmt.Sprintf(" | exported=%d", st.TotalExport)
 				if st.LastError != "" {
 					extra += fmt.Sprintf(" | last_err=%q", st.LastError)
 				}
