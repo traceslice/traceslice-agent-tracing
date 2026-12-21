@@ -277,16 +277,17 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		return cur
 	}
 
-	closeStep := func(ts time.Time, usage *ir.TokenUsage) {
+	closeStep := func(ts time.Time, usage *ir.TokenUsage, usageSource string) {
 		if step == nil {
 			return
 		}
 		if !ts.IsZero() && ts.After(step.endTime) {
 			step.endTime = ts
 		}
-		if usage != nil && !step.hasUsage {
+		if usage != nil && (!step.hasUsage || (usageSource == "token_usage_record" && step.usageSource != "token_usage_record")) {
 			step.usage = *usage
 			step.hasUsage = true
+			step.usageSource = usageSource
 		}
 		cur.steps = append(cur.steps, step)
 		if !step.endTime.IsZero() && step.endTime.After(cur.boundaryTime) {
@@ -305,7 +306,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				return existing
 			}
 			if step != nil && step.responseID != "" && step.responseID != responseID {
-				closeStep(ts, nil)
+				closeStep(ts, nil, "")
 			}
 		}
 		if step == nil {
@@ -341,7 +342,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		if cur == nil {
 			return
 		}
-		closeStep(ts, nil)
+		closeStep(ts, nil, "")
 		if !ts.IsZero() && ts.After(cur.endTime) {
 			cur.endTime = ts
 		}
@@ -372,6 +373,112 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		step = nil
 		toolByID = map[string]*ir.ToolCall{}
 		stepByResp = map[string]*modelStep{}
+	}
+
+	// handleTokenUsageRecord attaches authoritative per-response token usage identified by response_id.
+	// It binds to an existing step (open or already closed by a preceding token_count) without
+	// creating duplicate LLM spans, and only opens a new step for an unseen response_id.
+	handleTokenUsageRecord := func(ts time.Time, responseID, model string, raw *rawTokenUsage, line int) {
+		if cur == nil {
+			return
+		}
+		usage, ok := normalizeSingleUsage(raw)
+		if !ok {
+			return
+		}
+		if responseID != "" {
+			if target, exists := stepByResp[responseID]; exists {
+				if !target.hasUsage || target.usageSource != "token_usage_record" {
+					target.usage = usage
+					target.hasUsage = true
+					target.usageSource = "token_usage_record"
+				}
+				if model != "" && target.model == "" {
+					target.model = model
+				}
+				if step == target {
+					closeStep(ts, nil, "")
+				}
+				cur.lastLine = line
+				return
+			}
+		}
+		if step != nil {
+			if responseID != "" && step.responseID == "" {
+				step.responseID = responseID
+				stepByResp[responseID] = step
+			}
+			if model != "" && step.model == "" {
+				step.model = model
+			}
+			closeStep(ts, &usage, "token_usage_record")
+			cur.lastLine = line
+			return
+		}
+		// If token_count closed the step slightly before token_usage_record arrived, upgrade it in place.
+		if len(cur.steps) > 0 {
+			last := cur.steps[len(cur.steps)-1]
+			if last.responseID == "" && (!last.hasUsage || last.usageSource == "token_count") {
+				if responseID != "" {
+					last.responseID = responseID
+					stepByResp[responseID] = last
+				}
+				if model != "" && last.model == "" {
+					last.model = model
+				}
+				last.usage = usage
+				last.hasUsage = true
+				last.usageSource = "token_usage_record"
+				cur.lastLine = line
+				return
+			}
+		}
+		// Unseen response_id with no preceding response_item: create a dedicated step for it.
+		s := ensureStep(ts, responseID)
+		if model != "" && s.model == "" {
+			s.model = model
+		}
+		closeStep(ts, &usage, "token_usage_record")
+		cur.lastLine = line
+	}
+
+	// handleTokenCount processes legacy/supplementary event_msg.token_count records.
+	// It closes an open step or backfills a closed step lacking usage, and NEVER synthesizes
+	// a new empty LLM step when the response was already recorded by token_usage_record.
+	handleTokenCount := func(ts time.Time, responseID string, raw *rawTokenUsage, line int) {
+		if cur == nil {
+			return
+		}
+		usage, ok := normalizeSingleUsage(raw)
+		if !ok {
+			return
+		}
+		if responseID != "" {
+			if target, exists := stepByResp[responseID]; exists {
+				if !target.hasUsage {
+					target.usage = usage
+					target.hasUsage = true
+					target.usageSource = "token_count"
+				}
+				if step == target {
+					closeStep(ts, nil, "")
+				}
+				cur.lastLine = line
+				return
+			}
+		}
+		if step != nil {
+			closeStep(ts, &usage, "token_count")
+			cur.lastLine = line
+			return
+		}
+		if len(cur.steps) > 0 && !cur.steps[len(cur.steps)-1].hasUsage {
+			last := cur.steps[len(cur.steps)-1]
+			last.usage = usage
+			last.hasUsage = true
+			last.usageSource = "token_count"
+			cur.lastLine = line
+		}
 	}
 
 	scanner := bufio.NewScanner(f)
@@ -462,37 +569,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				warn("codex token_usage_record unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
 				continue
 			}
-			if cur == nil {
-				continue
-			}
-			usage, ok := normalizeSingleUsage(tur.effectiveUsage())
-			if !ok {
-				continue
-			}
-			if tur.ResponseID != "" {
-				if target, exists := stepByResp[tur.ResponseID]; exists {
-					if !target.hasUsage {
-						target.usage = usage
-						target.hasUsage = true
-					}
-					if tur.Model != "" && target.model == "" {
-						target.model = tur.Model
-					}
-					if step == target {
-						closeStep(ts, nil)
-					}
-					cur.lastLine = lineNo
-					continue
-				}
-			}
-			if step == nil {
-				ensureStep(ts, tur.ResponseID)
-			}
-			if tur.Model != "" && step.model == "" {
-				step.model = tur.Model
-			}
-			closeStep(ts, &usage)
-			cur.lastLine = lineNo
+			handleTokenUsageRecord(ts, tur.ResponseID, tur.Model, tur.effectiveUsage(), lineNo)
 
 		case "event_msg":
 			var ev eventMsgPayload
@@ -568,41 +645,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					cur.lastLine = lineNo
 				}
 
-			case "token_count", "token_usage_record":
-				if cur == nil {
-					continue
-				}
-				rawUsage := ev.singleUsage()
-				usage, ok := normalizeSingleUsage(rawUsage)
-				if !ok {
-					continue
-				}
-				if ev.ResponseID != "" {
-					if target, exists := stepByResp[ev.ResponseID]; exists {
-						if !target.hasUsage {
-							target.usage = usage
-							target.hasUsage = true
-						}
-						if step == target {
-							closeStep(ts, nil)
-						}
-						cur.lastLine = lineNo
-						continue
-					}
-				}
-				if step != nil {
-					closeStep(ts, &usage)
-				} else if len(cur.steps) > 0 && !cur.steps[len(cur.steps)-1].hasUsage {
-					last := cur.steps[len(cur.steps)-1]
-					last.usage = usage
-					last.hasUsage = true
-				} else {
-					s := ensureStep(ts, ev.ResponseID)
-					s.usage = usage
-					s.hasUsage = true
-					closeStep(ts, nil)
-				}
-				cur.lastLine = lineNo
+			case "token_usage_record":
+				handleTokenUsageRecord(ts, ev.ResponseID, "", ev.singleUsage(), lineNo)
+
+			case "token_count":
+				handleTokenCount(ts, ev.ResponseID, ev.singleUsage(), lineNo)
 
 			case "task_complete", "turn_complete":
 				if cur != nil {
@@ -1072,6 +1119,7 @@ type modelStep struct {
 	toolCalls       []*ir.ToolCall
 	usage           ir.TokenUsage
 	hasUsage        bool
+	usageSource     string // "token_usage_record" or "token_count"
 }
 
 // --- JSONL schema types ---

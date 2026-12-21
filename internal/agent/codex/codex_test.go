@@ -298,3 +298,133 @@ func TestResponseIDGroupingToolsErrorsAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected MCP tool renamed to linear.create_issue, got %+v", turn.ToolCalls[1])
 	}
 }
+
+func TestNoDuplicateLLMSpan_Case1_SimpleQA(t *testing.T) {
+	// Exact event order from Case 1: response_item.message.assistant -> token_usage_record -> event_msg.token_count
+	rollout := strings.Join([]string{
+		`{"timestamp":"2026-12-21T20:22:14.000Z","type":"session_meta","payload":{"id":"sess-case1","cli_version":"0.150.0","model_provider":"openai","base_instructions":{"text":"You are Codex."}}}`,
+		`{"timestamp":"2026-12-21T20:22:14.601Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-hi"}}`,
+		`{"timestamp":"2026-12-21T20:22:15.942Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
+		`{"timestamp":"2026-12-21T20:22:15.943Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-hi","item":{"type":"UserMessage","content":[{"type":"text","text":"hi"}]}}}`,
+		`{"timestamp":"2026-12-21T20:22:19.999Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-hi","item":{"type":"AgentMessage","content":[{"type":"text","text":"你好！今天有什么需要我帮忙的？"}]}}}`,
+		`{"timestamp":"2026-12-21T20:22:20.002Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好！今天有什么需要我帮忙的？"}]}}`,
+		`{"timestamp":"2026-12-21T20:22:20.106Z","type":"token_usage_record","payload":{"response_id":"resp_hi_1","session_id":"sess-case1","turn_id":"turn-hi","model":"gpt-5.4","usage":{"input_tokens":17200,"cached_input_tokens":12000,"output_tokens":81,"total_tokens":17281}}}`,
+		`{"timestamp":"2026-12-21T20:22:20.107Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":17200,"cached_input_tokens":12000,"output_tokens":81,"total_tokens":17281}}}}`,
+		`{"timestamp":"2026-12-21T20:22:21.667Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-hi"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "rollout-case1.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(turns))
+	}
+	if len(turns[0].LLMCalls) != 1 {
+		t.Fatalf("expected exactly 1 LLM span (no duplicate from token_count), got %d: %+v", len(turns[0].LLMCalls), turns[0].LLMCalls)
+	}
+	llm := turns[0].LLMCalls[0]
+	if llm.ID != "resp_hi_1" || llm.Usage.Total != 17281 || llm.Model != "gpt-5.4" {
+		t.Fatalf("unexpected llm call: %+v", llm)
+	}
+	if !llm.EndTime.After(llm.StartTime) {
+		t.Fatalf("expected positive duration, got start=%v end=%v", llm.StartTime, llm.EndTime)
+	}
+}
+
+func TestNoDuplicateLLMSpan_Case2_InterleavedToolsAndTokenEvents(t *testing.T) {
+	// Exact pattern from Case 2: 4 response_ids, 3 tool calls interleaved between token_usage_record and token_count.
+	rollout := strings.Join([]string{
+		`{"timestamp":"2026-12-21T20:25:00.000Z","type":"session_meta","payload":{"id":"sess-case2","cli_version":"0.150.0","model_provider":"openai"}}`,
+		`{"timestamp":"2026-12-21T20:25:01.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-proj"}}`,
+		`{"timestamp":"2026-12-21T20:25:01.100Z","type":"turn_context","payload":{"model":"gpt-5.4"}}`,
+		`{"timestamp":"2026-12-21T20:25:01.200Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-proj","item":{"type":"UserMessage","content":[{"type":"text","text":"帮我简明扼要了解下这个项目"}]}}}`,
+		// Call 1 + Tool 1 interleaved before token_count
+		`{"timestamp":"2026-12-21T20:25:03.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"tc1","arguments":"{\"cmd\":\"ls\"}"}}`,
+		`{"timestamp":"2026-12-21T20:25:03.100Z","type":"token_usage_record","payload":{"response_id":"resp_1","model":"gpt-5.4","usage":{"input_tokens":17300,"output_tokens":126,"total_tokens":17426}}}`,
+		`{"timestamp":"2026-12-21T20:25:03.400Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"tc1","status":"completed","exit_code":0,"stdout":"README.md"}}`,
+		`{"timestamp":"2026-12-21T20:25:03.450Z","type":"response_item","payload":{"type":"function_call_output","call_id":"tc1","output":"README.md"}}`,
+		`{"timestamp":"2026-12-21T20:25:03.500Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":17300,"output_tokens":126,"total_tokens":17426}}}}`,
+		// Call 2 + Tool 2 interleaved before token_count
+		`{"timestamp":"2026-12-21T20:25:05.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"tc2","arguments":"{\"cmd\":\"cat README.md\"}"}}`,
+		`{"timestamp":"2026-12-21T20:25:05.100Z","type":"token_usage_record","payload":{"response_id":"resp_2","model":"gpt-5.4","usage":{"input_tokens":17400,"output_tokens":163,"total_tokens":17563}}}`,
+		`{"timestamp":"2026-12-21T20:25:05.300Z","type":"response_item","payload":{"type":"function_call_output","call_id":"tc2","output":"# Project"}}`,
+		`{"timestamp":"2026-12-21T20:25:05.350Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":17400,"output_tokens":163,"total_tokens":17563}}}}`,
+		// Call 3 + Tool 3 interleaved before token_count
+		`{"timestamp":"2026-12-21T20:25:07.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"tc3","arguments":"{\"cmd\":\"cat go.mod\"}"}}`,
+		`{"timestamp":"2026-12-21T20:25:07.100Z","type":"token_usage_record","payload":{"response_id":"resp_3","model":"gpt-5.4","usage":{"input_tokens":19200,"output_tokens":210,"total_tokens":19410}}}`,
+		`{"timestamp":"2026-12-21T20:25:07.300Z","type":"response_item","payload":{"type":"function_call_output","call_id":"tc3","output":"module demo"}}`,
+		`{"timestamp":"2026-12-21T20:25:07.350Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":19200,"output_tokens":210,"total_tokens":19410}}}}`,
+		// Call 4 (final answer) + adjacent token_count
+		`{"timestamp":"2026-12-21T20:25:10.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"这是一个 Go 项目。"}]}}`,
+		`{"timestamp":"2026-12-21T20:25:10.100Z","type":"token_usage_record","payload":{"response_id":"resp_4","model":"gpt-5.4","usage":{"input_tokens":20800,"output_tokens":246,"total_tokens":21046}}}`,
+		`{"timestamp":"2026-12-21T20:25:10.101Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20800,"output_tokens":246,"total_tokens":21046}}}}`,
+		`{"timestamp":"2026-12-21T20:25:10.500Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-proj"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "rollout-case2.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(turns))
+	}
+	turn := turns[0]
+	if len(turn.LLMCalls) != 4 {
+		t.Fatalf("expected exactly 4 LLM spans, got %d: %+v", len(turn.LLMCalls), turn.LLMCalls)
+	}
+	if len(turn.ToolCalls) != 3 {
+		t.Fatalf("expected 3 tool calls, got %d", len(turn.ToolCalls))
+	}
+	wantTotals := []int64{17426, 17563, 19410, 21046}
+	wantIDs := []string{"resp_1", "resp_2", "resp_3", "resp_4"}
+	for i := range wantTotals {
+		if turn.LLMCalls[i].ID != wantIDs[i] || turn.LLMCalls[i].Usage.Total != wantTotals[i] {
+			t.Fatalf("llm[%d] = id:%q total:%d, want id:%q total:%d",
+				i, turn.LLMCalls[i].ID, turn.LLMCalls[i].Usage.Total, wantIDs[i], wantTotals[i])
+		}
+		if !turn.LLMCalls[i].EndTime.After(turn.LLMCalls[i].StartTime) {
+			t.Fatalf("llm[%d] expected positive duration, got start=%v end=%v", i, turn.LLMCalls[i].StartTime, turn.LLMCalls[i].EndTime)
+		}
+	}
+}
+
+func TestTokenCountBeforeTokenUsageRecordUpgradesInPlace(t *testing.T) {
+	rollout := strings.Join([]string{
+		`{"timestamp":"2026-12-21T20:30:00Z","type":"session_meta","payload":{"id":"sess-rev"}}`,
+		`{"timestamp":"2026-12-21T20:30:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-rev"}}`,
+		`{"timestamp":"2026-12-21T20:30:01.2Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-rev","item":{"type":"UserMessage","content":[{"type":"text","text":"ping"}]}}}`,
+		`{"timestamp":"2026-12-21T20:30:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pong"}]}}`,
+		// token_count arrives BEFORE token_usage_record
+		`{"timestamp":"2026-12-21T20:30:02.1Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}}`,
+		`{"timestamp":"2026-12-21T20:30:02.2Z","type":"token_usage_record","payload":{"response_id":"resp_rev_1","model":"gpt-5.4","usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10,"total_tokens":110}}}`,
+		`{"timestamp":"2026-12-21T20:30:02.5Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-rev"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "rollout-rev.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || len(turns[0].LLMCalls) != 1 {
+		t.Fatalf("expected 1 turn with 1 upgraded LLM call, got %+v", turns)
+	}
+	llm := turns[0].LLMCalls[0]
+	if llm.ID != "resp_rev_1" || llm.Usage.CacheRead != 50 || llm.Model != "gpt-5.4" {
+		t.Fatalf("expected in-place upgrade from token_usage_record, got %+v", llm)
+	}
+}
