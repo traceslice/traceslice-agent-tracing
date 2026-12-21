@@ -1,0 +1,27 @@
+# Local design and working docs (not tracked in git)
+docs/
+
+# Binaries and build outputs
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# Local worktrees & IDE / OS files
+.worktrees/
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local secrets / test configs
+.env
+.env.local
+*.local.json
