@@ -36,6 +36,10 @@ func RunHook(ctx context.Context, ad agent.TranscriptAdapter, stdin io.Reader, l
 	if err != nil {
 		return SyncSummary{}, err
 	}
+	if filter, ok := ad.(interface{ ShouldExportHookEvent(agent.HookEvent) bool }); ok && !filter.ShouldExportHookEvent(ev) {
+		logger.Info("buffered intermediate hook event", "agent", ad.Name(), "event", ev.EventName)
+		return SyncSummary{}, nil
+	}
 	cwd := ev.CWD
 	if cwd == "" {
 		cwd, _ = os.Getwd()

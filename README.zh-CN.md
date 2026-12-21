@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing**（`traceslice-agent-tracing`）是一个轻量的 Go 单二进制本地轨迹采集器，用于采集各类 AI 编程与办公 Agent 的本地执行轨迹，并以标准 **OpenTelemetry（OTLP）GenAI** 语义规范上报至 [TraceSlice](https://github.com/traceslice)（或任意兼容 OTLP 的后端）。
 
-> **当前状态**：积极开发中 —— 已支持 **OpenAI Codex**、**Claude Code** 与 **DeepSeek Harness（`dsh`）**。
+> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness（`dsh`）**、**Cursor**、**Antigravity**、**WorkBuddy**、**Qoder** 与 **ZCode**。
 
 ## 为什么做这个工具？
 
@@ -24,7 +24,11 @@
 | 已支持 | **OpenAI Codex**（`codex`） | 生命周期 Hook + 本地 Rollout JSONL 轨迹（`hook-transcript`） |
 | 已支持 | **Claude Code**（`claude-code`） | 生命周期 Hook + 本地 Session JSONL 轨迹（`hook-transcript`） |
 | 已支持 | **DeepSeek Harness**（`dsh`） | 运行时原生 OTel 插件（通过 `cordis.patch.yml` 配置 `@loongsuite/dsh-plugin`，`native-otel`） |
-| 规划中 | **WorkBuddy / Qoder / ZCode** | 兼容 Claude 规范的生命周期 Hook + 本地轨迹 |
+| 已支持 | **Antigravity**（`antigravity`） | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl`（`hook-transcript`） |
+| 已支持 | **Cursor**（`cursor`） | 多 Hook 事件缓冲（`beforeSubmitPrompt`/`after*`/`stop`）+ 轨迹合并（`hook-transcript`） |
+| 已支持 | **WorkBuddy**（`workbuddy`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
+| 已支持 | **Qoder**（`qoder`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
+| 已支持 | **ZCode**（`zcode`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 规划中 | **企业级 HTTP Hook 类 Agent**（如千问办公、Qoder HTTP Hook） | Webhook 接收端 → OTLP 桥接 |
 
 ## 快速开始

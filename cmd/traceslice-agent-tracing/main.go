@@ -12,9 +12,14 @@ import (
 	"time"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/antigravity"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/cursor"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dsh"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qoder"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/collector"
 	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/otlp"
@@ -28,9 +33,14 @@ var (
 
 func main() {
 	reg := agent.NewRegistry(
-		codex.New(),
+		antigravity.New(),
 		claudecode.New(),
+		codex.New(),
+		cursor.New(),
 		dsh.New(),
+		qoder.New(),
+		workbuddy.New(),
+		zcode.New(),
 	)
 
 	if len(os.Args) < 2 {
