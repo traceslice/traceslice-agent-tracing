@@ -2,12 +2,16 @@ package codex
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,11 +20,21 @@ import (
 )
 
 const (
-	AgentName      = "codex"
-	hookSubcommand = "hook codex"
+	AgentName       = "codex"
+	hookSubcommand  = "hook codex"
+	maxHistoryChars = 128 * 1024
 )
 
-// Adapter implements agent.Adapter for OpenAI Codex CLI.
+var (
+	injectedContextTagRe = regexp.MustCompile(`</?(?:environment_context|user_instructions|skill|INSTRUCTIONS)\b`)
+	agentsMDHeaderRe     = regexp.MustCompile(`(?m)^#\s*AGENTS\.md instructions for\b`)
+	skillPromptFragRe    = regexp.MustCompile(`<skill>\s*<name>([^<\n]+)</name>`)
+	skillDocRe           = regexp.MustCompile(`([A-Za-z0-9._@+-]+)/SKILL\.md\b`)
+	skillScriptRe        = regexp.MustCompile(`\bskills/(?:\.[A-Za-z0-9._-]+/)?([A-Za-z0-9._@+-]+)/scripts/`)
+	rolloutUUIDRe        = regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`)
+)
+
+// Adapter implements agent.ContextualTranscriptAdapter for OpenAI Codex CLI.
 type Adapter struct {
 	// HomeDir overrides os.UserHomeDir() in tests.
 	HomeDir string
@@ -111,11 +125,12 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	return agent.CheckResult{Installed: true, ConfigPath: hooksPath, Detail: "Stop hook registered and features.hooks enabled"}
 }
 
-// ParseHookStdin decodes Codex's Stop hook stdin JSON payload.
+// ParseHookStdin decodes Codex's Stop hook stdin JSON payload, including turn_id when present.
 func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	var raw struct {
 		SessionID      string `json:"session_id"`
 		ThreadID       string `json:"thread_id"`
+		TurnID         string `json:"turn_id"`
 		TranscriptPath string `json:"transcript_path"`
 		RolloutPath    string `json:"rollout_path"`
 		CWD            string `json:"cwd"`
@@ -137,6 +152,7 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	}
 	return agent.HookEvent{
 		SessionID:      sid,
+		TurnID:         raw.TurnID,
 		TranscriptPath: tp,
 		CWD:            raw.CWD,
 		EventName:      raw.HookEventName,
@@ -182,63 +198,180 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 	return candidates[0], nil
 }
 
-// ParseTranscript parses a Codex rollout JSONL file into normalized IR turns.
+// ParseTranscript parses a Codex rollout JSONL file and returns all turns (including unfinalized ones).
 func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
+	res, err := a.ParseTranscriptWithOptions(path, agent.ParseOptions{IncludeUnfinalized: true})
+	if err != nil {
+		return nil, err
+	}
+	return res.Turns, nil
+}
+
+// ParseTranscriptWithOptions parses both legacy and modern Codex rollout JSONL files,
+// handling object/string base_instructions, task_started/task_complete/turn_aborted turn boundaries,
+// item_completed.UserMessage extraction, injected-context filtering, response_id/token_count step grouping,
+// real span timing reconstruction, and diagnostic logging on malformed records.
+func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open codex rollout %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("open codex rollout %s: %w", path, err)
 	}
 	defer f.Close()
 
 	var (
-		sessionID     string
-		cliVersion    string
-		cwd           string
-		modelProvider = "openai"
-		currentModel  string
-		systemPrompt  string
+		sessionID         string
+		cliVersion        string
+		cwd               string
+		modelProvider     = "openai"
+		baseInstructions  string
+		parentThreadID    string
+		isSubagentThread  bool
+		currentModel      string
+		reasoningEffort   string
+		developerMessages []string
+		injectedContext   []string
+		toolDefinitions   []ir.ToolDefinition
+		seenTaskLifecycle bool
 
-		turns      []ir.Turn
-		cur        *ir.Turn
-		turnIdx    int
-		pendingTC  = map[string]int{} // call_id -> index in cur.ToolCalls
-		curHistory []ir.Message
-		lineNo     int
+		parsedTurns []*parsedTurn
+		cur         *parsedTurn
+		step        *modelStep
+		toolByID    = map[string]*ir.ToolCall{}
+		stepByResp  = map[string]*modelStep{}
+		lastTS      time.Time
+		lineNo      int
+		warnings    int
 	)
 
-	flushTurn := func() {
+	warn := func(msg string, args ...any) {
+		warnings++
+		if opts.Logger != nil {
+			opts.Logger.Warn(msg, args...)
+		}
+	}
+
+	collectUnique := func(dst *[]string, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		for _, existing := range *dst {
+			if existing == val {
+				return
+			}
+		}
+		*dst = append(*dst, val)
+	}
+
+	ensureTurn := func(ts time.Time) *parsedTurn {
+		if cur == nil {
+			cur = &parsedTurn{
+				startTime:    ts,
+				endTime:      ts,
+				boundaryTime: ts,
+				model:        currentModel,
+				effort:       reasoningEffort,
+				cwd:          cwd,
+			}
+		}
+		return cur
+	}
+
+	closeStep := func(ts time.Time, usage *ir.TokenUsage) {
+		if step == nil {
+			return
+		}
+		if !ts.IsZero() && ts.After(step.endTime) {
+			step.endTime = ts
+		}
+		if usage != nil && !step.hasUsage {
+			step.usage = *usage
+			step.hasUsage = true
+		}
+		cur.steps = append(cur.steps, step)
+		if !step.endTime.IsZero() && step.endTime.After(cur.boundaryTime) {
+			cur.boundaryTime = step.endTime
+		}
+		step = nil
+	}
+
+	ensureStep := func(ts time.Time, responseID string) *modelStep {
+		t := ensureTurn(ts)
+		if responseID != "" {
+			if existing, ok := stepByResp[responseID]; ok {
+				if !ts.IsZero() && ts.After(existing.endTime) {
+					existing.endTime = ts
+				}
+				return existing
+			}
+			if step != nil && step.responseID != "" && step.responseID != responseID {
+				closeStep(ts, nil)
+			}
+		}
+		if step == nil {
+			start := ts
+			estimated := false
+			if !t.boundaryTime.IsZero() && (start.IsZero() || t.boundaryTime.Before(start)) {
+				start = t.boundaryTime
+				estimated = true
+			}
+			step = &modelStep{
+				responseID:      responseID,
+				startTime:       start,
+				endTime:         ts,
+				timingEstimated: estimated,
+				model:           t.model,
+			}
+			if responseID != "" {
+				stepByResp[responseID] = step
+			}
+		} else {
+			if responseID != "" && step.responseID == "" {
+				step.responseID = responseID
+				stepByResp[responseID] = step
+			}
+			if !ts.IsZero() && ts.After(step.endTime) {
+				step.endTime = ts
+			}
+		}
+		return step
+	}
+
+	finishTurn := func(ts time.Time, completed, aborted bool) {
 		if cur == nil {
 			return
 		}
-		if cur.EndTime.IsZero() {
-			cur.EndTime = cur.StartTime
+		closeStep(ts, nil)
+		if !ts.IsZero() && ts.After(cur.endTime) {
+			cur.endTime = ts
 		}
-		turns = append(turns, *cur)
+		if cur.endTime.IsZero() {
+			cur.endTime = cur.startTime
+		}
+		cur.completed = completed
+		cur.aborted = aborted
+		if cur.userInput == "" {
+			cur.userInput = cur.userInputFallback
+		}
+		if cur.finalOutput == "" {
+			for i := len(cur.steps) - 1; i >= 0; i-- {
+				if strings.TrimSpace(cur.steps[i].text) != "" {
+					cur.finalOutput = cur.steps[i].text
+					break
+				}
+			}
+		}
+		isEmpty := cur.turnID == "" && cur.userInput == "" && cur.finalOutput == "" && len(cur.steps) == 0
+		if !isEmpty {
+			cur.devMsgCount = len(developerMessages)
+			cur.injectedCount = len(injectedContext)
+			cur.toolDefs = append([]ir.ToolDefinition(nil), toolDefinitions...)
+			parsedTurns = append(parsedTurns, cur)
+		}
 		cur = nil
-		pendingTC = map[string]int{}
-	}
-
-	startTurn := func(ts time.Time, turnID, userMsg string) {
-		flushTurn()
-		turnIdx++
-		if turnID == "" {
-			turnID = fmt.Sprintf("turn-%d", turnIdx)
-		}
-		cur = &ir.Turn{
-			AgentName:    AgentName,
-			AgentVersion: cliVersion,
-			SessionID:    sessionID,
-			TurnID:       turnID,
-			Name:         "codex.turn",
-			CWD:          cwd,
-			StartTime:    ts,
-			EndTime:      ts,
-			UserInput:    userMsg,
-			SystemPrompt: systemPrompt,
-		}
-		if userMsg != "" {
-			curHistory = append(curHistory, ir.Message{Role: "user", Content: userMsg})
-		}
+		step = nil
+		toolByID = map[string]*ir.ToolCall{}
+		stepByResp = map[string]*modelStep{}
 	}
 
 	scanner := bufio.NewScanner(f)
@@ -253,210 +386,692 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 
 		var rec rolloutRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			warn("codex rollout line unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
 			continue
 		}
 		ts := parseTimestamp(rec.Timestamp)
+		if ts.IsZero() {
+			ts = lastTS
+		} else {
+			lastTS = ts
+		}
 
 		switch rec.Type {
 		case "session_meta":
 			var meta sessionMetaPayload
-			if json.Unmarshal(rec.Payload, &meta) == nil {
-				if meta.ID != "" {
-					sessionID = meta.ID
-				}
-				if meta.CLIVersion != "" {
-					cliVersion = meta.CLIVersion
-				}
-				if meta.CWD != "" {
-					cwd = meta.CWD
-				}
-				if meta.ModelProvider != "" {
-					modelProvider = meta.ModelProvider
-				}
-				if meta.BaseInstructions != "" {
-					systemPrompt = meta.BaseInstructions
-				}
+			if err := json.Unmarshal(rec.Payload, &meta); err != nil {
+				warn("codex session_meta unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
+				continue
+			}
+			if meta.ID != "" {
+				sessionID = meta.ID
+			} else if meta.SessionID != "" {
+				sessionID = meta.SessionID
+			}
+			if meta.CLIVersion != "" {
+				cliVersion = meta.CLIVersion
+			}
+			if meta.CWD != "" {
+				cwd = meta.CWD
+			}
+			if meta.ModelProvider != "" {
+				modelProvider = meta.ModelProvider
+			}
+			if bi := extractBaseInstructions(meta.BaseInstructions); bi != "" {
+				baseInstructions = bi
+			}
+			if meta.ParentThreadID != "" {
+				parentThreadID = meta.ParentThreadID
+				isSubagentThread = true
+			}
+			if meta.ThreadSource == "subagent" {
+				isSubagentThread = true
 			}
 
 		case "turn_context":
 			var tc turnContextPayload
-			if json.Unmarshal(rec.Payload, &tc) == nil {
-				if tc.Model != "" {
-					currentModel = tc.Model
-				}
-				if tc.CWD != "" {
-					cwd = tc.CWD
-				}
-				if cur != nil && tc.TurnID != "" && strings.HasPrefix(cur.TurnID, "turn-") {
-					cur.TurnID = tc.TurnID
+			if err := json.Unmarshal(rec.Payload, &tc); err != nil {
+				warn("codex turn_context unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
+				continue
+			}
+			t := ensureTurn(ts)
+			if tc.Model != "" {
+				currentModel = tc.Model
+				t.model = tc.Model
+			}
+			if tc.CWD != "" {
+				cwd = tc.CWD
+				t.cwd = tc.CWD
+			}
+			eff := tc.Effort
+			if eff == "" {
+				eff = tc.ReasoningEffort
+			}
+			if eff != "" {
+				reasoningEffort = eff
+				t.effort = eff
+			}
+			if tc.TurnID != "" && t.turnID == "" {
+				t.turnID = tc.TurnID
+			}
+			t.lastLine = lineNo
+
+		case "token_usage_record":
+			var tur tokenUsageRecordPayload
+			if err := json.Unmarshal(rec.Payload, &tur); err != nil {
+				warn("codex token_usage_record unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
+				continue
+			}
+			if cur == nil {
+				continue
+			}
+			usage, ok := normalizeSingleUsage(tur.effectiveUsage())
+			if !ok {
+				continue
+			}
+			if tur.ResponseID != "" {
+				if target, exists := stepByResp[tur.ResponseID]; exists {
+					if !target.hasUsage {
+						target.usage = usage
+						target.hasUsage = true
+					}
+					if tur.Model != "" && target.model == "" {
+						target.model = tur.Model
+					}
+					if step == target {
+						closeStep(ts, nil)
+					}
+					cur.lastLine = lineNo
+					continue
 				}
 			}
+			if step == nil {
+				ensureStep(ts, tur.ResponseID)
+			}
+			if tur.Model != "" && step.model == "" {
+				step.model = tur.Model
+			}
+			closeStep(ts, &usage)
+			cur.lastLine = lineNo
 
 		case "event_msg":
 			var ev eventMsgPayload
-			if json.Unmarshal(rec.Payload, &ev) != nil {
+			if err := json.Unmarshal(rec.Payload, &ev); err != nil {
+				warn("codex event_msg unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
 				continue
 			}
+
 			switch ev.Type {
+			case "task_started":
+				seenTaskLifecycle = true
+				if cur != nil {
+					finishTurn(ts, false, false)
+				}
+				cur = &parsedTurn{
+					turnID:       ev.TurnID,
+					startTime:    ts,
+					endTime:      ts,
+					boundaryTime: ts,
+					model:        currentModel,
+					effort:       reasoningEffort,
+					cwd:          cwd,
+					lastLine:     lineNo,
+				}
+
 			case "user_message":
 				msg := strings.TrimSpace(ev.Message)
-				if msg != "" {
-					startTurn(ts, "", msg)
-					cur.LastSourceLine = lineNo
+				if msg == "" {
+					continue
 				}
+				// In legacy rollouts without task_started, a new user_message starts a new turn.
+				if !seenTaskLifecycle && cur != nil && (cur.userInput != "" || len(cur.steps) > 0) {
+					finishTurn(ts, true, false)
+				}
+				t := ensureTurn(ts)
+				if t.userInput == "" {
+					t.userInput = msg
+				}
+				if !ts.IsZero() && ts.After(t.boundaryTime) && len(t.steps) == 0 {
+					t.boundaryTime = ts
+				}
+				t.lastLine = lineNo
+
+			case "item_completed":
+				if ev.Item == nil {
+					continue
+				}
+				if ev.Item.Type == "UserMessage" {
+					text := strings.TrimSpace(extractContentText(ev.Item.Content))
+					if text != "" {
+						if !seenTaskLifecycle && cur != nil && (cur.userInput != "" || len(cur.steps) > 0) {
+							finishTurn(ts, true, false)
+						}
+						t := ensureTurn(ts)
+						if ev.TurnID != "" && t.turnID == "" {
+							t.turnID = ev.TurnID
+						}
+						// item_completed UserMessage is the canonical real user prompt.
+						t.userInput = text
+						if !ts.IsZero() && ts.After(t.boundaryTime) && len(t.steps) == 0 {
+							t.boundaryTime = ts
+						}
+						t.lastLine = lineNo
+					}
+				}
+
 			case "agent_message":
 				if cur != nil && strings.TrimSpace(ev.Message) != "" {
-					cur.FinalOutput = ev.Message
-					if !ts.IsZero() {
-						cur.EndTime = ts
+					cur.finalOutput = ev.Message
+					if !ts.IsZero() && ts.After(cur.endTime) {
+						cur.endTime = ts
 					}
-					cur.LastSourceLine = lineNo
+					cur.lastLine = lineNo
 				}
-			case "token_count":
-				if cur != nil && ev.Info != nil && ev.Info.LastTokenUsage != nil {
-					u := ev.Info.LastTokenUsage
-					usage := ir.TokenUsage{
-						Input:     u.InputTokens,
-						Output:    u.OutputTokens,
-						Total:     u.TotalTokens,
-						CacheRead: u.CachedInputTokens,
-						Reasoning: u.ReasoningOutputTokens,
-					}
-					if len(cur.LLMCalls) > 0 {
-						last := &cur.LLMCalls[len(cur.LLMCalls)-1]
-						if last.Usage.Input == 0 && last.Usage.Output == 0 {
-							last.Usage = usage
+
+			case "token_count", "token_usage_record":
+				if cur == nil {
+					continue
+				}
+				rawUsage := ev.singleUsage()
+				usage, ok := normalizeSingleUsage(rawUsage)
+				if !ok {
+					continue
+				}
+				if ev.ResponseID != "" {
+					if target, exists := stepByResp[ev.ResponseID]; exists {
+						if !target.hasUsage {
+							target.usage = usage
+							target.hasUsage = true
 						}
-					} else {
-						cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
-							ID:        fmt.Sprintf("llm-%d", lineNo),
-							Provider:  modelProvider,
-							Model:     currentModel,
-							StartTime: ts,
-							EndTime:   ts,
-							Usage:     usage,
-						})
+						if step == target {
+							closeStep(ts, nil)
+						}
+						cur.lastLine = lineNo
+						continue
 					}
-					cur.LastSourceLine = lineNo
 				}
+				if step != nil {
+					closeStep(ts, &usage)
+				} else if len(cur.steps) > 0 && !cur.steps[len(cur.steps)-1].hasUsage {
+					last := cur.steps[len(cur.steps)-1]
+					last.usage = usage
+					last.hasUsage = true
+				} else {
+					s := ensureStep(ts, ev.ResponseID)
+					s.usage = usage
+					s.hasUsage = true
+					closeStep(ts, nil)
+				}
+				cur.lastLine = lineNo
+
 			case "task_complete", "turn_complete":
 				if cur != nil {
-					if !ts.IsZero() {
-						cur.EndTime = ts
+					if ev.TurnID != "" && cur.turnID == "" {
+						cur.turnID = ev.TurnID
 					}
-					cur.LastSourceLine = lineNo
+					if strings.TrimSpace(ev.LastAgentMessage) != "" && cur.finalOutput == "" {
+						cur.finalOutput = ev.LastAgentMessage
+					}
+					cur.lastLine = lineNo
+					finishTurn(ts, true, false)
+				}
+
+			case "turn_aborted":
+				if cur != nil {
+					if ev.TurnID != "" && cur.turnID == "" {
+						cur.turnID = ev.TurnID
+					}
+					cur.lastLine = lineNo
+					finishTurn(ts, true, true)
+				}
+
+			default:
+				if cur == nil {
+					continue
+				}
+				if (ev.Type == "mcp_tool_call_begin" || ev.Type == "mcp_tool_call_end") && ev.CallID != "" {
+					if tc, ok := toolByID[ev.CallID]; ok && ev.Invocation != nil && ev.Invocation.Server != "" && ev.Invocation.Tool != "" {
+						tc.Name = ev.Invocation.Server + "." + ev.Invocation.Tool
+					}
+				}
+				if ev.Type == "web_search_end" && ev.CallID != "" {
+					tc, ok := toolByID[ev.CallID]
+					if !ok {
+						s := ensureStep(ts, "")
+						tc = &ir.ToolCall{
+							CallID:    ev.CallID,
+							Name:      "web_search",
+							StartTime: ts,
+							EndTime:   ts,
+						}
+						s.toolCalls = append(s.toolCalls, tc)
+						toolByID[tc.CallID] = tc
+					}
+					if tc.Arguments == "" {
+						if len(ev.Action) > 0 && string(ev.Action) != "null" {
+							tc.Arguments = strings.TrimSpace(string(ev.Action))
+						} else if ev.Query != "" {
+							b, _ := json.Marshal(map[string]string{"query": ev.Query})
+							tc.Arguments = string(b)
+						}
+					}
+				}
+				if ev.CallID != "" && strings.HasSuffix(ev.Type, "_end") {
+					if tc, ok := toolByID[ev.CallID]; ok {
+						if !ts.IsZero() && ts.After(tc.EndTime) {
+							tc.EndTime = ts
+						}
+						if ev.Status == "failed" || ev.Status == "declined" || (ev.ExitCode != nil && *ev.ExitCode != 0) || hasNonEmptyRaw(ev.Error) || hasNonEmptyRaw(ev.CodexErrorInfo) {
+							tc.IsError = true
+							tc.ErrorMessage = extractToolError(ev)
+						}
+						if tc.Result == "" {
+							tc.Result = extractEventToolOutput(ev)
+						}
+						if !ts.IsZero() && ts.After(cur.boundaryTime) {
+							cur.boundaryTime = ts
+						}
+					}
 				}
 			}
 
 		case "response_item":
 			var item responseItemPayload
-			if json.Unmarshal(rec.Payload, &item) != nil {
+			if err := json.Unmarshal(rec.Payload, &item); err != nil {
+				warn("codex response_item unmarshal failed", "file", filepath.Base(path), "line", lineNo, "err", err)
 				continue
 			}
+			t := ensureTurn(ts)
+
 			switch item.Type {
 			case "message":
 				text := extractContentText(item.Content)
 				switch item.Role {
+				case "developer":
+					collectUnique(&developerMessages, text)
 				case "user":
-					if cur == nil && strings.TrimSpace(text) != "" {
-						startTurn(ts, "", text)
-						cur.LastSourceLine = lineNo
+					if text != "" {
+						for _, sk := range extractPromptSkills(text) {
+							collectUnique(&t.promptSkills, sk)
+						}
+						if isInjectedContext(text) {
+							collectUnique(&injectedContext, text)
+						} else if t.userInputFallback == "" {
+							t.userInputFallback = text
+						}
 					}
 				case "assistant":
-					if cur == nil {
-						startTurn(ts, "", "")
-					}
+					s := ensureStep(ts, item.ResponseID)
 					if strings.TrimSpace(text) != "" {
-						cur.FinalOutput = text
-						outMsg := ir.Message{Role: "assistant", Content: text}
-						cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
-							ID:           fmt.Sprintf("msg-%d", lineNo),
-							Provider:     modelProvider,
-							Model:        currentModel,
-							StartTime:    ts,
-							EndTime:      ts,
-							Input:        cloneMessages(curHistory),
-							Output:       []ir.Message{outMsg},
-							FinishReason: "stop",
-						})
-						curHistory = append(curHistory, outMsg)
+						if s.text != "" {
+							s.text += "\n" + text
+						} else {
+							s.text = text
+						}
+						t.finalOutput = s.text
 					}
-					if !ts.IsZero() {
-						cur.EndTime = ts
-					}
-					cur.LastSourceLine = lineNo
 				}
+				if !ts.IsZero() && ts.After(t.endTime) {
+					t.endTime = ts
+				}
+				t.lastLine = lineNo
+
+			case "reasoning":
+				reasoning := extractReasoning(item.ContentRaw, item.Summary)
+				if reasoning != "" {
+					s := ensureStep(ts, item.ResponseID)
+					if s.reasoning != "" {
+						s.reasoning += "\n" + reasoning
+					} else {
+						s.reasoning = reasoning
+					}
+				}
+				t.lastLine = lineNo
 
 			case "function_call", "custom_tool_call":
-				if cur == nil {
-					startTurn(ts, "", "")
-				}
+				s := ensureStep(ts, item.ResponseID)
 				args := item.Arguments
 				if args == "" {
 					args = item.Input
 				}
-				tc := ir.ToolCall{
+				tc := &ir.ToolCall{
 					CallID:    item.CallID,
 					Name:      item.Name,
+					SkillName: detectSkillFromToolCall(item.Name, args),
 					Arguments: args,
 					StartTime: ts,
 					EndTime:   ts,
 				}
-				cur.ToolCalls = append(cur.ToolCalls, tc)
-				if item.CallID != "" {
-					pendingTC[item.CallID] = len(cur.ToolCalls) - 1
+				s.toolCalls = append(s.toolCalls, tc)
+				if tc.CallID != "" {
+					toolByID[tc.CallID] = tc
 				}
-				// Ensure an LLM call records this tool_call generation if none precedes it cleanly.
-				toolCallMsg := ir.Message{
-					Role: "assistant",
-					ToolCalls: []ir.MessageToolCall{{
-						ID:        item.CallID,
-						Name:      item.Name,
+				if !ts.IsZero() && ts.After(t.endTime) {
+					t.endTime = ts
+				}
+				t.lastLine = lineNo
+
+			case "local_shell_call":
+				s := ensureStep(ts, item.ResponseID)
+				callID := item.CallID
+				if callID == "" {
+					callID = item.ID
+				}
+				if callID == "" {
+					callID = fmt.Sprintf("local_shell_%d", lineNo)
+				}
+				args := strings.TrimSpace(string(item.Action))
+				if args == "null" {
+					args = ""
+				}
+				tc := &ir.ToolCall{
+					CallID:    callID,
+					Name:      "local_shell",
+					SkillName: detectSkillFromToolCall("local_shell", args),
+					Arguments: args,
+					StartTime: ts,
+					EndTime:   ts,
+				}
+				s.toolCalls = append(s.toolCalls, tc)
+				toolByID[callID] = tc
+				t.lastLine = lineNo
+
+			case "web_search_call":
+				callID := item.ID
+				if callID == "" {
+					callID = item.CallID
+				}
+				if callID == "" {
+					callID = fmt.Sprintf("web_search_%d", lineNo)
+				}
+				args := strings.TrimSpace(string(item.Action))
+				if args == "null" {
+					args = ""
+				}
+				if existing, ok := toolByID[callID]; ok {
+					if existing.Arguments == "" {
+						existing.Arguments = args
+					}
+					if !ts.IsZero() && ts.After(existing.EndTime) {
+						existing.EndTime = ts
+					}
+				} else {
+					s := ensureStep(ts, item.ResponseID)
+					tc := &ir.ToolCall{
+						CallID:    callID,
+						Name:      "web_search",
 						Arguments: args,
-					}},
+						StartTime: ts,
+						EndTime:   ts,
+					}
+					s.toolCalls = append(s.toolCalls, tc)
+					toolByID[callID] = tc
 				}
-				cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
-					ID:           fmt.Sprintf("tc-llm-%d", lineNo),
-					Provider:     modelProvider,
-					Model:        currentModel,
-					StartTime:    ts,
-					EndTime:      ts,
-					Input:        cloneMessages(curHistory),
-					Output:       []ir.Message{toolCallMsg},
-					FinishReason: "tool_calls",
-				})
-				curHistory = append(curHistory, toolCallMsg)
-				if !ts.IsZero() {
-					cur.EndTime = ts
-				}
-				cur.LastSourceLine = lineNo
+				t.lastLine = lineNo
 
 			case "function_call_output", "custom_tool_call_output":
-				if cur != nil {
-					if idx, ok := pendingTC[item.CallID]; ok {
-						cur.ToolCalls[idx].Result = item.Output
-						if !ts.IsZero() {
-							cur.ToolCalls[idx].EndTime = ts
+				outText := rawOutputToString(item.Output)
+				if tc, ok := toolByID[item.CallID]; ok {
+					if tc.Result == "" {
+						tc.Result = outText
+					}
+					if !ts.IsZero() && ts.After(tc.EndTime) {
+						tc.EndTime = ts
+					}
+				}
+				if !ts.IsZero() {
+					if ts.After(t.endTime) {
+						t.endTime = ts
+					}
+					if ts.After(t.boundaryTime) {
+						t.boundaryTime = ts
+					}
+				}
+				t.lastLine = lineNo
+
+			case "tool_search_output":
+				for _, td := range extractToolDefinitions(item.Tools) {
+					exists := false
+					for _, known := range toolDefinitions {
+						if known.Name == td.Name {
+							exists = true
+							break
 						}
 					}
-					curHistory = append(curHistory, ir.Message{
-						Role:       "tool",
-						ToolCallID: item.CallID,
-						Content:    item.Output,
-					})
-					if !ts.IsZero() {
-						cur.EndTime = ts
+					if !exists {
+						toolDefinitions = append(toolDefinitions, td)
 					}
-					cur.LastSourceLine = lineNo
 				}
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan codex rollout %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("scan codex rollout %s: %w", path, err)
 	}
-	flushTurn()
-	return turns, nil
+	if cur != nil {
+		finishTurn(lastTS, false, false)
+	}
+
+	// Fallback SessionID so distinct rollouts can never collide on empty/"unknown".
+	if sessionID == "" {
+		sessionID = fallbackSessionID(path)
+	}
+
+	var (
+		out                []ir.Turn
+		skippedUnfinalized int
+		history            []ir.Message
+	)
+
+	for i, pt := range parsedTurns {
+		superseded := i < len(parsedTurns)-1
+		turnID := pt.turnID
+		if turnID == "" {
+			turnID = fmt.Sprintf("turn-%d", i+1)
+		}
+
+		finalized := opts.IncludeUnfinalized ||
+			pt.completed ||
+			superseded ||
+			(opts.StoppedTurnID != "" && pt.turnID == opts.StoppedTurnID) ||
+			(!seenTaskLifecycle && (pt.userInput != "" || pt.finalOutput != "" || len(pt.steps) > 0))
+
+		if !finalized {
+			skippedUnfinalized++
+			continue
+		}
+
+		// Build multi-turn bounded LLM history & flatten step tool calls.
+		var turnMsgs []ir.Message
+		if pt.userInput != "" {
+			turnMsgs = append(turnMsgs, ir.Message{Role: "user", Content: pt.userInput})
+		}
+
+		var llmCalls []ir.LLMCall
+		var toolCalls []ir.ToolCall
+
+		for stepIdx, st := range pt.steps {
+			outMsg := ir.Message{
+				Role:      "assistant",
+				Content:   st.text,
+				Reasoning: st.reasoning,
+			}
+			var stepToolMsgs []ir.Message
+			var earliestToolStart time.Time
+
+			for _, tc := range st.toolCalls {
+				if !tc.StartTime.IsZero() && (earliestToolStart.IsZero() || tc.StartTime.Before(earliestToolStart)) {
+					earliestToolStart = tc.StartTime
+				}
+				if tc.EndTime.IsZero() || tc.EndTime.Before(tc.StartTime) {
+					if !st.endTime.Before(tc.StartTime) {
+						tc.EndTime = st.endTime
+					} else {
+						tc.EndTime = tc.StartTime
+					}
+				}
+				toolCalls = append(toolCalls, *tc)
+				outMsg.ToolCalls = append(outMsg.ToolCalls, ir.MessageToolCall{
+					ID:        tc.CallID,
+					Name:      tc.Name,
+					Arguments: tc.Arguments,
+				})
+				toolOut := tc.Result
+				if toolOut == "" && tc.ErrorMessage != "" {
+					toolOut = tc.ErrorMessage
+				}
+				stepToolMsgs = append(stepToolMsgs, ir.Message{
+					Role:       "tool",
+					ToolCallID: tc.CallID,
+					Content:    toolOut,
+				})
+			}
+
+			finishReason := "stop"
+			if len(st.toolCalls) > 0 {
+				finishReason = "tool_calls"
+			}
+
+			genStart := st.startTime
+			if genStart.IsZero() {
+				genStart = pt.startTime
+			}
+			genEnd := st.endTime
+			if !earliestToolStart.IsZero() && (genEnd.IsZero() || earliestToolStart.Before(genEnd)) {
+				genEnd = earliestToolStart
+			}
+			if genEnd.IsZero() || genEnd.Before(genStart) {
+				genEnd = genStart
+			}
+
+			callID := st.responseID
+			if callID == "" {
+				callID = fmt.Sprintf("%s-step-%d", turnID, stepIdx)
+			}
+			model := st.model
+			if model == "" {
+				model = pt.model
+			}
+
+			var outSlice []ir.Message
+			if outMsg.Content != "" || outMsg.Reasoning != "" || len(outMsg.ToolCalls) > 0 {
+				outSlice = []ir.Message{outMsg}
+			}
+
+			llmMeta := map[string]string{
+				"codex.step_index": strconv.Itoa(stepIdx),
+			}
+			if st.responseID != "" {
+				llmMeta["codex.response_id"] = st.responseID
+			}
+
+			llmCalls = append(llmCalls, ir.LLMCall{
+				ID:              callID,
+				Provider:        modelProvider,
+				Model:           model,
+				StartTime:       genStart,
+				EndTime:         genEnd,
+				TimingEstimated: st.timingEstimated,
+				Input:           boundedHistory(history, turnMsgs, maxHistoryChars),
+				Output:          outSlice,
+				Usage:           st.usage,
+				FinishReason:    finishReason,
+				Reasoning:       st.reasoning,
+				Metadata:        llmMeta,
+			})
+
+			if len(outSlice) > 0 {
+				turnMsgs = append(turnMsgs, outMsg)
+			}
+			turnMsgs = append(turnMsgs, stepToolMsgs...)
+		}
+
+		history = append(history, turnMsgs...)
+
+		meta := map[string]string{
+			"codex.turn_id":                   turnID,
+			"codex.developer_message_count":   strconv.Itoa(pt.devMsgCount),
+			"codex.injected_context_count":    strconv.Itoa(pt.injectedCount),
+			"codex.tool_call_count":           strconv.Itoa(len(toolCalls)),
+			"codex.base_instructions_present": strconv.FormatBool(baseInstructions != ""),
+		}
+		if isSubagentThread {
+			meta["codex.is_subagent"] = "true"
+		}
+		if parentThreadID != "" {
+			meta["codex.parent_thread_id"] = parentThreadID
+		}
+
+		statusMsg := ""
+		if pt.aborted {
+			statusMsg = "Turn interrupted by user"
+		}
+
+		out = append(out, ir.Turn{
+			AgentName:       AgentName,
+			AgentVersion:    cliVersion,
+			SessionID:       sessionID,
+			TurnID:          turnID,
+			Name:            "codex.turn",
+			CWD:             pt.cwd,
+			StartTime:       pt.startTime,
+			EndTime:         pt.endTime,
+			UserInput:       pt.userInput,
+			FinalOutput:     pt.finalOutput,
+			SystemPrompt:    baseInstructions,
+			ReasoningEffort: pt.effort,
+			Aborted:         pt.aborted,
+			StatusMessage:   statusMsg,
+			PromptSkills:    pt.promptSkills,
+			ToolDefinitions: pt.toolDefs,
+			LLMCalls:        llmCalls,
+			ToolCalls:       toolCalls,
+			Metadata:        meta,
+			LastSourceLine:  pt.lastLine,
+		})
+	}
+
+	return agent.ParseResult{
+		Turns:              out,
+		SkippedUnfinalized: skippedUnfinalized,
+		Warnings:           warnings,
+	}, nil
+}
+
+// --- Internal turn/step accumulation structs ---
+
+type parsedTurn struct {
+	turnID            string
+	startTime         time.Time
+	endTime           time.Time
+	boundaryTime      time.Time
+	model             string
+	effort            string
+	cwd               string
+	userInput         string
+	userInputFallback string
+	finalOutput       string
+	promptSkills      []string
+	toolDefs          []ir.ToolDefinition
+	steps             []*modelStep
+	completed         bool
+	aborted           bool
+	devMsgCount       int
+	injectedCount     int
+	lastLine          int
+}
+
+type modelStep struct {
+	responseID      string
+	model           string
+	startTime       time.Time
+	endTime         time.Time
+	timingEstimated bool
+	text            string
+	reasoning       string
+	toolCalls       []*ir.ToolCall
+	usage           ir.TokenUsage
+	hasUsage        bool
 }
 
 // --- JSONL schema types ---
@@ -468,43 +1083,123 @@ type rolloutRecord struct {
 }
 
 type sessionMetaPayload struct {
-	ID               string `json:"id"`
-	CWD              string `json:"cwd"`
-	CLIVersion       string `json:"cli_version"`
-	ModelProvider    string `json:"model_provider"`
-	BaseInstructions string `json:"base_instructions"`
+	ID               string          `json:"id"`
+	SessionID        string          `json:"session_id"`
+	CWD              string          `json:"cwd"`
+	CLIVersion       string          `json:"cli_version"`
+	ModelProvider    string          `json:"model_provider"`
+	BaseInstructions json.RawMessage `json:"base_instructions"`
+	ParentThreadID   string          `json:"parent_thread_id"`
+	ThreadSource     string          `json:"thread_source"`
 }
 
 type turnContextPayload struct {
-	TurnID string `json:"turn_id"`
-	CWD    string `json:"cwd"`
-	Model  string `json:"model"`
+	TurnID          string `json:"turn_id"`
+	CWD             string `json:"cwd"`
+	Model           string `json:"model"`
+	Effort          string `json:"effort"`
+	ReasoningEffort string `json:"reasoning_effort"`
+}
+
+type rawTokenUsage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+	TotalTokens           int64 `json:"total_tokens"`
+}
+
+type tokenUsageRecordPayload struct {
+	ResponseID     string         `json:"response_id"`
+	Model          string         `json:"model"`
+	Usage          *rawTokenUsage `json:"usage"`
+	TokenUsage     *rawTokenUsage `json:"token_usage"`
+	LastTokenUsage *rawTokenUsage `json:"last_token_usage"`
+}
+
+func (p tokenUsageRecordPayload) effectiveUsage() *rawTokenUsage {
+	if p.Usage != nil {
+		return p.Usage
+	}
+	if p.TokenUsage != nil {
+		return p.TokenUsage
+	}
+	return p.LastTokenUsage
 }
 
 type eventMsgPayload struct {
-	Type    string `json:"type"`
-	Message string `json:"message"`
-	Text    string `json:"text"`
-	Info    *struct {
-		LastTokenUsage *struct {
-			InputTokens           int64 `json:"input_tokens"`
-			CachedInputTokens     int64 `json:"cached_input_tokens"`
-			OutputTokens          int64 `json:"output_tokens"`
-			ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
-			TotalTokens           int64 `json:"total_tokens"`
-		} `json:"last_token_usage"`
+	Type             string          `json:"type"`
+	TurnID           string          `json:"turn_id"`
+	ResponseID       string          `json:"response_id"`
+	CallID           string          `json:"call_id"`
+	Message          string          `json:"message"`
+	LastAgentMessage string          `json:"last_agent_message"`
+	Text             string          `json:"text"`
+	Status           string          `json:"status"`
+	Query            string          `json:"query"`
+	Stdout           string          `json:"stdout"`
+	Stderr           string          `json:"stderr"`
+	AggregatedOutput string          `json:"aggregated_output"`
+	ExitCode         *int            `json:"exit_code"`
+	Error            json.RawMessage `json:"error"`
+	CodexErrorInfo   json.RawMessage `json:"codex_error_info"`
+	Result           json.RawMessage `json:"result"`
+	Action           json.RawMessage `json:"action"`
+	Usage            *rawTokenUsage  `json:"usage"`
+	Info             *struct {
+		LastTokenUsage  *rawTokenUsage `json:"last_token_usage"`
+		TotalTokenUsage *rawTokenUsage `json:"total_token_usage"`
 	} `json:"info"`
+	Item *struct {
+		Type    string         `json:"type"`
+		ID      string         `json:"id"`
+		Kind    string         `json:"kind"`
+		Content []contentBlock `json:"content"`
+	} `json:"item"`
+	Invocation *struct {
+		Server string `json:"server"`
+		Tool   string `json:"tool"`
+	} `json:"invocation"`
+}
+
+func (e eventMsgPayload) singleUsage() *rawTokenUsage {
+	if e.Info != nil && e.Info.LastTokenUsage != nil {
+		return e.Info.LastTokenUsage
+	}
+	if e.Usage != nil {
+		return e.Usage
+	}
+	return nil
 }
 
 type responseItemPayload struct {
-	Type      string         `json:"type"`
-	Role      string         `json:"role"`
-	Content   []contentBlock `json:"content"`
-	Name      string         `json:"name"`
-	Arguments string         `json:"arguments"`
-	Input     string         `json:"input"`
-	CallID    string         `json:"call_id"`
-	Output    string         `json:"output"`
+	Type       string            `json:"type"`
+	ID         string            `json:"id"`
+	ResponseID string            `json:"response_id"`
+	Role       string            `json:"role"`
+	Content    []contentBlock    `json:"-"`
+	ContentRaw json.RawMessage   `json:"content"`
+	Summary    []json.RawMessage `json:"summary"`
+	Name       string            `json:"name"`
+	Arguments  string            `json:"arguments"`
+	Input      string            `json:"input"`
+	CallID     string            `json:"call_id"`
+	Output     json.RawMessage   `json:"output"`
+	Action     json.RawMessage   `json:"action"`
+	Tools      []json.RawMessage `json:"tools"`
+}
+
+func (r *responseItemPayload) UnmarshalJSON(data []byte) error {
+	type alias responseItemPayload
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*r = responseItemPayload(aux)
+	if len(r.ContentRaw) > 0 && r.ContentRaw[0] == '[' {
+		_ = json.Unmarshal(r.ContentRaw, &r.Content)
+	}
+	return nil
 }
 
 type contentBlock struct {
@@ -512,14 +1207,239 @@ type contentBlock struct {
 	Text string `json:"text"`
 }
 
+// --- Parsing helpers ---
+
+func extractBaseInstructions(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var asStr string
+	if json.Unmarshal(raw, &asStr) == nil {
+		return strings.TrimSpace(asStr)
+	}
+	var asObj struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &asObj) == nil {
+		return strings.TrimSpace(asObj.Text)
+	}
+	return ""
+}
+
+func normalizeSingleUsage(u *rawTokenUsage) (ir.TokenUsage, bool) {
+	if u == nil {
+		return ir.TokenUsage{}, false
+	}
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.CachedInputTokens < 0 || u.ReasoningOutputTokens < 0 {
+		return ir.TokenUsage{}, false
+	}
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 {
+		return ir.TokenUsage{}, false
+	}
+	if u.CachedInputTokens > u.InputTokens || u.ReasoningOutputTokens > u.OutputTokens {
+		return ir.TokenUsage{}, false
+	}
+	total := u.TotalTokens
+	if total <= 0 {
+		total = u.InputTokens + u.OutputTokens
+	}
+	return ir.TokenUsage{
+		Input:     u.InputTokens,
+		Output:    u.OutputTokens,
+		Total:     total,
+		CacheRead: u.CachedInputTokens,
+		Reasoning: u.ReasoningOutputTokens,
+	}, true
+}
+
+func isInjectedContext(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return injectedContextTagRe.MatchString(trimmed) || agentsMDHeaderRe.MatchString(trimmed)
+}
+
+func extractPromptSkills(text string) []string {
+	if !strings.Contains(text, "<skill>") {
+		return nil
+	}
+	var out []string
+	for _, m := range skillPromptFragRe.FindAllStringSubmatch(text, -1) {
+		name := strings.TrimSpace(m[1])
+		if name != "" && len(name) <= 64 && !strings.HasPrefix(name, ".") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func detectSkillFromToolCall(toolName, args string) string {
+	switch toolName {
+	case "exec_command", "exec", "shell", "local_shell", "bash", "js", "read_mcp_resource":
+	default:
+		return ""
+	}
+	for _, re := range []*regexp.Regexp{skillDocRe, skillScriptRe} {
+		if m := re.FindStringSubmatch(args); len(m) > 1 {
+			name := strings.TrimSpace(m[1])
+			if name != "" && len(name) <= 64 && !strings.HasPrefix(name, ".") {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 func extractContentText(blocks []contentBlock) string {
 	var parts []string
 	for _, b := range blocks {
-		if strings.TrimSpace(b.Text) != "" {
-			parts = append(parts, b.Text)
+		if b.Type == "" || b.Type == "input_text" || b.Type == "output_text" || b.Type == "text" {
+			if strings.TrimSpace(b.Text) != "" {
+				parts = append(parts, b.Text)
+			}
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func extractReasoning(contentRaw json.RawMessage, summary []json.RawMessage) string {
+	if len(contentRaw) > 0 && string(contentRaw) != "null" {
+		var s string
+		if json.Unmarshal(contentRaw, &s) == nil && strings.TrimSpace(s) != "" {
+			return s
+		}
+		var arr []contentBlock
+		if json.Unmarshal(contentRaw, &arr) == nil {
+			if t := extractContentText(arr); t != "" {
+				return t
+			}
+		}
+	}
+	var parts []string
+	for _, raw := range summary {
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			parts = append(parts, s)
+			continue
+		}
+		var blk contentBlock
+		if json.Unmarshal(raw, &blk) == nil && strings.TrimSpace(blk.Text) != "" {
+			parts = append(parts, blk.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func rawOutputToString(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func hasNonEmptyRaw(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != `""`
+}
+
+func extractToolError(ev eventMsgPayload) string {
+	if hasNonEmptyRaw(ev.Error) {
+		return rawOutputToString(ev.Error)
+	}
+	if hasNonEmptyRaw(ev.CodexErrorInfo) {
+		return rawOutputToString(ev.CodexErrorInfo)
+	}
+	if ev.AggregatedOutput != "" {
+		return ev.AggregatedOutput
+	}
+	if ev.Stderr != "" {
+		return ev.Stderr
+	}
+	if ev.ExitCode != nil {
+		return fmt.Sprintf("Exit code: %d", *ev.ExitCode)
+	}
+	return ev.Status
+}
+
+func extractEventToolOutput(ev eventMsgPayload) string {
+	if ev.AggregatedOutput != "" {
+		return ev.AggregatedOutput
+	}
+	if ev.Stdout != "" {
+		return ev.Stdout
+	}
+	return rawOutputToString(ev.Result)
+}
+
+func extractToolDefinitions(rawTools []json.RawMessage) []ir.ToolDefinition {
+	var out []ir.ToolDefinition
+	for _, raw := range rawTools {
+		var ns struct {
+			Name        string            `json:"name"`
+			Description string            `json:"description"`
+			Parameters  any               `json:"parameters"`
+			Tools       []json.RawMessage `json:"tools"`
+		}
+		if json.Unmarshal(raw, &ns) != nil {
+			continue
+		}
+		if len(ns.Tools) > 0 {
+			out = append(out, extractToolDefinitions(ns.Tools)...)
+			continue
+		}
+		if ns.Name != "" {
+			out = append(out, ir.ToolDefinition{
+				Name:        ns.Name,
+				Description: ns.Description,
+				Parameters:  ns.Parameters,
+			})
+		}
+	}
+	return out
+}
+
+func fallbackSessionID(path string) string {
+	base := filepath.Base(path)
+	if m := rolloutUUIDRe.FindStringSubmatch(base); len(m) > 1 {
+		return m[1]
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	sum := sha256.Sum256([]byte(abs))
+	return "file-" + hex.EncodeToString(sum[:8])
+}
+
+func boundedHistory(earlier, current []ir.Message, maxChars int) []ir.Message {
+	all := make([]ir.Message, 0, len(earlier)+len(current))
+	all = append(all, earlier...)
+	all = append(all, current...)
+	if maxChars <= 0 || len(all) == 0 {
+		return all
+	}
+	used := 0
+	start := len(all)
+	for start > 0 {
+		b, _ := json.Marshal(all[start-1])
+		if used+len(b) > maxChars {
+			break
+		}
+		used += len(b)
+		start--
+	}
+	if start == 0 {
+		return all
+	}
+	out := make([]ir.Message, 0, len(all)-start+1)
+	out = append(out, ir.Message{
+		Role:    "system",
+		Content: fmt.Sprintf("[%d earlier message(s) omitted: conversation exceeds %d bytes]", start, maxChars),
+	})
+	out = append(out, all[start:]...)
+	return out
 }
 
 func parseTimestamp(s string) time.Time {
@@ -533,15 +1453,6 @@ func parseTimestamp(s string) time.Time {
 		return t
 	}
 	return time.Time{}
-}
-
-func cloneMessages(in []ir.Message) []ir.Message {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]ir.Message, len(in))
-	copy(out, in)
-	return out
 }
 
 // --- hooks.json & config.toml helpers ---

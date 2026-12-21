@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
@@ -44,9 +45,31 @@ type CheckResult struct {
 // HookEvent is the normalized payload received from an agent's lifecycle hook on stdin.
 type HookEvent struct {
 	SessionID      string
+	TurnID         string
 	TranscriptPath string
 	CWD            string
 	EventName      string
+}
+
+// ParseOptions passes hook/sync context and diagnostic logging into adapters that support it.
+type ParseOptions struct {
+	StoppedTurnID      string       // non-empty when invoked from a Stop hook that includes turn_id
+	IncludeUnfinalized bool         // true in manual `sync` mode; false in hook mode
+	Logger             *slog.Logger // optional diagnostic logger for parse warnings
+}
+
+// ParseResult contains parsed turns plus diagnostic counters.
+type ParseResult struct {
+	Turns              []ir.Turn
+	SkippedUnfinalized int
+	Warnings           int
+}
+
+// ContextualTranscriptAdapter is an optional extension of TranscriptAdapter for adapters
+// that need hook context (e.g. stoppedTurnId) and emit structured parse diagnostics.
+type ContextualTranscriptAdapter interface {
+	TranscriptAdapter
+	ParseTranscriptWithOptions(path string, opts ParseOptions) (ParseResult, error)
 }
 
 // Adapter is the common interface implemented by every supported agent.

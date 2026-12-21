@@ -129,3 +129,26 @@ func TestExporterSendsGzipProtobufWithBearer(t *testing.T) {
 		t.Fatalf("expected tool span parent to equal root span id")
 	}
 }
+
+func TestRedactSecrets(t *testing.T) {
+	in := "Authorization: Bearer abcdefghijklmnopqrstuvwx and sk-proj-1234567890abcdefghijklmno and ts_write_1234567890abcdef"
+	got := redactSecrets(in)
+	for _, secret := range []string{"abcdefghijklmnopqrstuvwx", "sk-proj-1234567890abcdefghijklmno", "ts_write_1234567890abcdef"} {
+		if got == in || containsStr(got, secret) {
+			t.Fatalf("secret %q was not redacted: %s", secret, got)
+		}
+	}
+}
+
+func containsStr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

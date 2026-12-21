@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -194,30 +195,33 @@ func (e *Exporter) buildTurnSpans(turn ir.Turn, start time.Time) []*tracepb.Span
 	if e.userID != "" {
 		rootAttrs = append(rootAttrs, kvStr("traceslice.user.id", e.userID))
 	}
-	tags := e.mergedTags(turn.AgentName)
+	tags := e.mergedTags(turn)
 	if len(tags) > 0 {
 		rootAttrs = append(rootAttrs, kvStrArray("traceslice.tags", tags))
 	}
 	if turn.SystemPrompt != "" {
-		val, truncated := truncateUTF8(turn.SystemPrompt, e.maxAttrBytes)
+		val, truncated := truncateUTF8(redactSecrets(turn.SystemPrompt), e.maxAttrBytes)
 		rootAttrs = append(rootAttrs, kvStr("gen_ai.system_instructions", val))
 		if truncated {
 			rootAttrs = append(rootAttrs, kvBool("traceslice.metadata.system_truncated", true))
 		}
 	}
 	if turn.UserInput != "" {
-		inJSON, truncated := marshalMessages([]ir.Message{{Role: "user", Content: turn.UserInput}}, e.maxAttrBytes)
+		inJSON, truncated := marshalMessages([]ir.Message{{Role: "user", Content: redactSecrets(turn.UserInput)}}, e.maxAttrBytes)
 		rootAttrs = append(rootAttrs, kvStr("gen_ai.input.messages", inJSON))
 		if truncated {
 			rootAttrs = append(rootAttrs, kvBool("traceslice.metadata.input_truncated", true))
 		}
 	}
 	if turn.FinalOutput != "" {
-		outJSON, truncated := marshalMessages([]ir.Message{{Role: "assistant", Content: turn.FinalOutput}}, e.maxAttrBytes)
+		outJSON, truncated := marshalMessages([]ir.Message{{Role: "assistant", Content: redactSecrets(turn.FinalOutput)}}, e.maxAttrBytes)
 		rootAttrs = append(rootAttrs, kvStr("gen_ai.output.messages", outJSON))
 		if truncated {
 			rootAttrs = append(rootAttrs, kvBool("traceslice.metadata.output_truncated", true))
 		}
+	}
+	if turn.Aborted {
+		rootAttrs = append(rootAttrs, kvBool("traceslice.metadata.aborted", true))
 	}
 	if turn.CWD != "" {
 		rootAttrs = append(rootAttrs, kvStr("traceslice.metadata.cwd", turn.CWD))
@@ -227,7 +231,15 @@ func (e *Exporter) buildTurnSpans(turn ir.Turn, start time.Time) []*tracepb.Span
 	}
 	for k, v := range turn.Metadata {
 		if k != "" && v != "" {
-			rootAttrs = append(rootAttrs, kvStr("traceslice.metadata."+k, v))
+			rootAttrs = append(rootAttrs, kvStr("traceslice.metadata."+k, redactSecrets(v)))
+		}
+	}
+
+	rootStatus := &tracepb.Status{Code: tracepb.Status_STATUS_CODE_OK}
+	if turn.Aborted {
+		rootStatus.Message = turn.StatusMessage
+		if rootStatus.Message == "" {
+			rootStatus.Message = "Turn interrupted by user"
 		}
 	}
 
@@ -240,7 +252,7 @@ func (e *Exporter) buildTurnSpans(turn ir.Turn, start time.Time) []*tracepb.Span
 		StartTimeUnixNano: uint64(start.UnixNano()),
 		EndTimeUnixNano:   uint64(end.UnixNano()),
 		Attributes:        rootAttrs,
-		Status:            &tracepb.Status{Code: tracepb.Status_STATUS_CODE_OK},
+		Status:            rootStatus,
 	})
 
 	for i, call := range turn.LLMCalls {
@@ -299,15 +311,31 @@ func (e *Exporter) buildLLMSpan(
 	if call.FinishReason != "" {
 		attrs = append(attrs, kvStrArray("gen_ai.response.finish_reasons", []string{call.FinishReason}))
 	}
+	if turn.ReasoningEffort != "" {
+		attrs = append(attrs, kvStr("gen_ai.request.reasoning_effort", turn.ReasoningEffort))
+	}
+	if idx == 0 && len(turn.ToolDefinitions) > 0 {
+		if defsJSON, err := json.Marshal(turn.ToolDefinitions); err == nil && len(defsJSON) <= e.maxAttrBytes {
+			attrs = append(attrs, kvStr("gen_ai.tool.definitions", string(defsJSON)))
+		}
+	}
+	if call.TimingEstimated {
+		attrs = append(attrs, kvBool("traceslice.metadata.timing_estimated", true))
+	}
+	for k, v := range call.Metadata {
+		if k != "" && v != "" {
+			attrs = append(attrs, kvStr("traceslice.metadata."+k, redactSecrets(v)))
+		}
+	}
 	if len(call.Input) > 0 {
-		inJSON, truncated := marshalMessages(call.Input, e.maxAttrBytes)
+		inJSON, truncated := marshalMessages(redactMessages(call.Input), e.maxAttrBytes)
 		attrs = append(attrs, kvStr("gen_ai.input.messages", inJSON))
 		if truncated {
 			attrs = append(attrs, kvBool("traceslice.metadata.input_truncated", true))
 		}
 	}
 	if len(call.Output) > 0 {
-		outJSON, truncated := marshalMessages(call.Output, e.maxAttrBytes)
+		outJSON, truncated := marshalMessages(redactMessages(call.Output), e.maxAttrBytes)
 		attrs = append(attrs, kvStr("gen_ai.output.messages", outJSON))
 		if truncated {
 			attrs = append(attrs, kvBool("traceslice.metadata.output_truncated", true))
@@ -388,14 +416,14 @@ func (e *Exporter) buildToolSpan(
 		attrs = append(attrs, kvStr("gen_ai.skill.name", tc.SkillName))
 	}
 	if tc.Arguments != "" {
-		val, truncated := truncateUTF8(tc.Arguments, e.maxAttrBytes)
+		val, truncated := truncateUTF8(redactSecrets(tc.Arguments), e.maxAttrBytes)
 		attrs = append(attrs, kvStr("gen_ai.tool.call.arguments", val))
 		if truncated {
 			attrs = append(attrs, kvBool("traceslice.metadata.input_truncated", true))
 		}
 	}
 	if tc.Result != "" {
-		val, truncated := truncateUTF8(tc.Result, e.maxAttrBytes)
+		val, truncated := truncateUTF8(redactSecrets(tc.Result), e.maxAttrBytes)
 		attrs = append(attrs, kvStr("gen_ai.tool.call.result", val))
 		if truncated {
 			attrs = append(attrs, kvBool("traceslice.metadata.output_truncated", true))
@@ -405,6 +433,10 @@ func (e *Exporter) buildToolSpan(
 	status := &tracepb.Status{Code: tracepb.Status_STATUS_CODE_OK}
 	if tc.IsError {
 		status.Code = tracepb.Status_STATUS_CODE_ERROR
+		if tc.ErrorMessage != "" {
+			msg, _ := truncateUTF8(redactSecrets(tc.ErrorMessage), 1024)
+			status.Message = msg
+		}
 	}
 
 	key := fmt.Sprintf("tool:%d:%s:%s", idx, tc.CallID, name)
@@ -458,20 +490,78 @@ func (e *Exporter) send(ctx context.Context, payload *collectortracepb.ExportTra
 	return nil
 }
 
-func (e *Exporter) mergedTags(agentName string) []string {
+func (e *Exporter) mergedTags(turn ir.Turn) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, t := range e.tags {
+	add := func(t string) {
 		t = strings.TrimSpace(t)
 		if t != "" && !seen[t] {
 			seen[t] = true
 			out = append(out, t)
 		}
 	}
-	if agentName != "" {
-		tag := "agent:" + agentName
-		if !seen[tag] {
-			out = append(out, tag)
+	for _, t := range e.tags {
+		add(t)
+	}
+	if turn.AgentName != "" {
+		add("agent:" + turn.AgentName)
+	}
+	for _, sk := range turn.PromptSkills {
+		if sk != "" {
+			add("skill:" + sk)
+		}
+	}
+	for _, tc := range turn.ToolCalls {
+		if tc.SkillName != "" {
+			add("skill:" + tc.SkillName)
+		}
+	}
+	return out
+}
+
+var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{16,}`),
+	regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{20,})\b`),
+	regexp.MustCompile(`\b(sk-proj-[A-Za-z0-9_-]{20,})\b`),
+	regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{20,})\b`),
+	regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9]{20,})\b`),
+	regexp.MustCompile(`\b(AKIA[0-9A-Z]{16})\b`),
+	regexp.MustCompile(`\b(ts_(?:write|read)_[A-Za-z0-9_-]{12,})\b`),
+	regexp.MustCompile(`(?i)((?:api[_-]?key|secret[_-]?key|access[_-]?token|password)\s*[:=]\s*["']?)[^\s"',;]{8,}`),
+}
+
+func redactSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	out := s
+	for i, re := range secretPatterns {
+		switch i {
+		case 0, 7:
+			out = re.ReplaceAllString(out, "${1}[REDACTED]")
+		default:
+			out = re.ReplaceAllString(out, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func redactMessages(msgs []ir.Message) []ir.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]ir.Message, len(msgs))
+	for i, m := range msgs {
+		out[i] = m
+		out[i].Content = redactSecrets(m.Content)
+		out[i].Reasoning = redactSecrets(m.Reasoning)
+		if len(m.ToolCalls) > 0 {
+			tcs := make([]ir.MessageToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				tcs[j] = tc
+				tcs[j].Arguments = redactSecrets(tc.Arguments)
+			}
+			out[i].ToolCalls = tcs
 		}
 	}
 	return out

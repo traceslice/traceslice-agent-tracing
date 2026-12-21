@@ -18,16 +18,22 @@ import (
 
 // SyncSummary summarizes one transcript sync/hook execution.
 type SyncSummary struct {
-	TranscriptPath string
-	TotalTurns     int
-	NewTurns       int
-	Exported       int
-	SkippedWindow  int
+	TranscriptPath     string
+	TotalTurns         int
+	DedupedTurns       int
+	NewTurns           int
+	Exported           int
+	SkippedWindow      int
+	SkippedUnfinalized int
+	ParseWarnings      int
 }
 
 // RunHook processes a hook invocation from stdin for the given transcript adapter.
 // Callers in hook mode should treat errors as fail-open (log locally, exit 0).
 func RunHook(ctx context.Context, ad agent.TranscriptAdapter, stdin io.Reader, logger *slog.Logger) (SyncSummary, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	data, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
 	if err != nil {
 		return SyncSummary{}, fmt.Errorf("read hook stdin: %w", err)
@@ -57,7 +63,15 @@ func RunHook(ctx context.Context, ad agent.TranscriptAdapter, stdin io.Reader, l
 	if err != nil {
 		return SyncSummary{}, err
 	}
-	return SyncFile(ctx, ad, cfg, transcriptPath, false, logger)
+	store, err := state.Open()
+	if err != nil {
+		return SyncSummary{}, err
+	}
+	return syncFileWithStore(ctx, ad, cfg, store, transcriptPath, false, agent.ParseOptions{
+		StoppedTurnID:      ev.TurnID,
+		IncludeUnfinalized: false,
+		Logger:             logger,
+	}, logger)
 }
 
 // SyncFile parses a transcript file, filters out already-exported turns (unless force=true),
@@ -70,14 +84,17 @@ func SyncFile(
 	force bool,
 	logger *slog.Logger,
 ) (SyncSummary, error) {
-	var summary SyncSummary
-	summary.TranscriptPath = transcriptPath
-
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	store, err := state.Open()
 	if err != nil {
-		return summary, err
+		return SyncSummary{TranscriptPath: transcriptPath}, err
 	}
-	return syncFileWithStore(ctx, ad, cfg, store, transcriptPath, force, logger)
+	return syncFileWithStore(ctx, ad, cfg, store, transcriptPath, force, agent.ParseOptions{
+		IncludeUnfinalized: true,
+		Logger:             logger,
+	}, logger)
 }
 
 func syncFileWithStore(
@@ -87,16 +104,40 @@ func syncFileWithStore(
 	store *state.Store,
 	transcriptPath string,
 	force bool,
+	parseOpts agent.ParseOptions,
 	logger *slog.Logger,
 ) (SyncSummary, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	summary := SyncSummary{TranscriptPath: transcriptPath}
 
-	turns, err := ad.ParseTranscript(transcriptPath)
-	if err != nil {
-		return summary, err
+	var turns []ir.Turn
+	if ctxAd, ok := ad.(agent.ContextualTranscriptAdapter); ok {
+		res, err := ctxAd.ParseTranscriptWithOptions(transcriptPath, parseOpts)
+		if err != nil {
+			return summary, err
+		}
+		turns = res.Turns
+		summary.SkippedUnfinalized = res.SkippedUnfinalized
+		summary.ParseWarnings = res.Warnings
+	} else {
+		var err error
+		turns, err = ad.ParseTranscript(transcriptPath)
+		if err != nil {
+			return summary, err
+		}
 	}
+
 	summary.TotalTurns = len(turns)
 	if len(turns) == 0 {
+		logger.Info("hook/sync completed with no exportable turns",
+			"agent", ad.Name(),
+			"file", filepath.Base(transcriptPath),
+			"total_turns", summary.TotalTurns,
+			"skipped_unfinalized", summary.SkippedUnfinalized,
+			"parse_warnings", summary.ParseWarnings,
+		)
 		return summary, nil
 	}
 
@@ -108,12 +149,21 @@ func syncFileWithStore(
 	var pending []ir.Turn
 	for _, t := range turns {
 		if !force && st.IsExported(transcriptPath, t.TurnID) {
+			summary.DedupedTurns++
 			continue
 		}
 		pending = append(pending, t)
 	}
 	summary.NewTurns = len(pending)
 	if len(pending) == 0 {
+		logger.Info("all turns already exported",
+			"agent", ad.Name(),
+			"file", filepath.Base(transcriptPath),
+			"total_turns", summary.TotalTurns,
+			"deduped_turns", summary.DedupedTurns,
+			"skipped_unfinalized", summary.SkippedUnfinalized,
+			"parse_warnings", summary.ParseWarnings,
+		)
 		return summary, nil
 	}
 
@@ -124,32 +174,45 @@ func syncFileWithStore(
 		return summary, err
 	}
 
-	exportCtx, cancel := context.WithTimeout(ctx, cfg.Timeout())
-	defer cancel()
+	// Export turn-by-turn so partial progress is persisted on transient failure.
+	for _, turn := range pending {
+		exportCtx, cancel := context.WithTimeout(ctx, cfg.Timeout())
+		res, err := exp.Export(exportCtx, []ir.Turn{turn})
+		cancel()
+		if err != nil {
+			st.LastError = err.Error()
+			_ = store.Save(ad.Name(), st)
+			logger.Warn("failed to export turn; remaining turns stay retryable",
+				"agent", ad.Name(),
+				"file", filepath.Base(transcriptPath),
+				"turn_id", turn.TurnID,
+				"exported_so_far", summary.Exported,
+				"err", err,
+			)
+			return summary, err
+		}
 
-	res, err := exp.Export(exportCtx, pending)
-	if err != nil {
-		st.LastError = err.Error()
-		_ = store.Save(ad.Name(), st)
-		return summary, err
+		st.MarkExported(transcriptPath, turn.TurnID, turn.LastSourceLine)
+		st.LastError = ""
+		st.TotalExport += res.Exported
+		if err := store.Save(ad.Name(), st); err != nil {
+			logger.Warn("failed to persist state cursor", "agent", ad.Name(), "err", err)
+		}
+
+		summary.Exported += res.Exported
+		summary.SkippedWindow += res.Skipped
 	}
 
-	for _, t := range pending {
-		st.MarkExported(transcriptPath, t.TurnID, t.LastSourceLine)
-	}
-	st.LastError = ""
-	st.TotalExport += res.Exported
-	if err := store.Save(ad.Name(), st); err != nil {
-		logger.Warn("failed to persist state cursor", "agent", ad.Name(), "err", err)
-	}
-
-	summary.Exported = res.Exported
-	summary.SkippedWindow = res.Skipped
 	logger.Info("exported agent turns",
 		"agent", ad.Name(),
 		"file", filepath.Base(transcriptPath),
-		"exported", res.Exported,
-		"skipped_window", res.Skipped,
+		"total_turns", summary.TotalTurns,
+		"new_turns", summary.NewTurns,
+		"deduped_turns", summary.DedupedTurns,
+		"exported", summary.Exported,
+		"skipped_window", summary.SkippedWindow,
+		"skipped_unfinalized", summary.SkippedUnfinalized,
+		"parse_warnings", summary.ParseWarnings,
 	)
 	return summary, nil
 }
