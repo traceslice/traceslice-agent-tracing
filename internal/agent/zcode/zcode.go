@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -309,8 +310,14 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			return agent.ParseResult{}, err
 		}
 		for i := range res.Turns {
+			turnNumber := i + 1
 			res.Turns[i].AgentName = AgentName
-			res.Turns[i].Name = AgentName + ".turn"
+			res.Turns[i].Name = fmt.Sprintf("%s.turn #%d", AgentName, turnNumber)
+			if res.Turns[i].Metadata == nil {
+				res.Turns[i].Metadata = map[string]string{}
+			}
+			delete(res.Turns[i].Metadata, claudecode.AgentName+".turn_number")
+			res.Turns[i].Metadata[AgentName+".turn_number"] = strconv.Itoa(turnNumber)
 			for j := range res.Turns[i].LLMCalls {
 				if p := inferProvider(res.Turns[i].LLMCalls[j].Model, ""); p != "" {
 					res.Turns[i].LLMCalls[j].Provider = p
@@ -406,16 +413,21 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 		}
 		turn, exists := turnByID[turnID]
 		if !exists {
+			turnNumber := len(turnOrder) + 1
+			meta := map[string]string{
+				AgentName + ".turn_number": strconv.Itoa(turnNumber),
+			}
+			if rec.TraceID != "" {
+				meta["zcode_trace_id"] = rec.TraceID
+			}
 			turn = &ir.Turn{
 				AgentName: AgentName,
 				SessionID: rec.SessionID,
 				TurnID:    turnID,
-				Name:      AgentName + ".turn",
+				Name:      fmt.Sprintf("%s.turn #%d", AgentName, turnNumber),
 				StartTime: startTS,
 				EndTime:   endTS,
-			}
-			if rec.TraceID != "" {
-				turn.Metadata = map[string]string{"zcode_trace_id": rec.TraceID}
+				Metadata:  meta,
 			}
 			turnByID[turnID] = turn
 			turnOrder = append(turnOrder, turn)

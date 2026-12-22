@@ -81,6 +81,9 @@ func TestParseTranscriptLegacyFormat(t *testing.T) {
 		t.Fatalf("expected 1 turn, got %d", len(turns))
 	}
 	turn := turns[0]
+	if turn.Name != "codex.turn #1" || turn.Metadata["codex.turn_number"] != "1" {
+		t.Fatalf("expected root span name 'codex.turn #1' and turn_number '1', got name=%q meta=%v", turn.Name, turn.Metadata)
+	}
 	if turn.SessionID != "sess-codex-1" || turn.SystemPrompt != "Be concise." || turn.UserInput != "run unit tests" || turn.FinalOutput != "All tests passed." {
 		t.Fatalf("unexpected turn summary: %+v", turn)
 	}
@@ -191,6 +194,14 @@ func TestMultiTurnLifecycleAndStopHookBeforeTaskComplete(t *testing.T) {
 	}
 	if res2.Turns[2].TurnID != "turn-3" || res2.Turns[2].UserInput != "q3" || res2.Turns[2].FinalOutput != "a3" {
 		t.Fatalf("unexpected turn-3: %+v", res2.Turns[2])
+	}
+	wantNames := []string{"codex.turn #1", "codex.turn #2", "codex.turn #3"}
+	wantNums := []string{"1", "2", "3"}
+	for i := range wantNames {
+		if res2.Turns[i].Name != wantNames[i] || res2.Turns[i].Metadata["codex.turn_number"] != wantNums[i] {
+			t.Fatalf("turn[%d]: got name=%q turn_number=%q, want name=%q turn_number=%q",
+				i, res2.Turns[i].Name, res2.Turns[i].Metadata["codex.turn_number"], wantNames[i], wantNums[i])
+		}
 	}
 	if res2.Turns[0].ReasoningEffort != "high" {
 		t.Fatalf("expected reasoning_effort=high, got %q", res2.Turns[0].ReasoningEffort)
@@ -544,5 +555,79 @@ func TestDynamicToolsLoadedAfterFirstLLMCallDoNotLeakBackward(t *testing.T) {
 	}
 	if len(turns[0].LLMCalls[1].ToolDefinitions) != 1 || turns[0].LLMCalls[1].ToolDefinitions[0].Name != "functions.exec" {
 		t.Fatalf("expected llm[1] to have [functions.exec], got %+v", turns[0].LLMCalls[1].ToolDefinitions)
+	}
+}
+
+func TestTurnNumberingAcrossSessionResumeAndAbortedTurns(t *testing.T) {
+	initial := strings.Join([]string{
+		`{"timestamp":"2026-12-22T10:00:00Z","type":"session_meta","payload":{"id":"sess-resume","cli_version":"0.150.0","model_provider":"openai"}}`,
+		`{"timestamp":"2026-12-22T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}`,
+		`{"timestamp":"2026-12-22T10:00:01.2Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-a","item":{"type":"UserMessage","content":[{"type":"text","text":"first"}]}}}`,
+		`{"timestamp":"2026-12-22T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply 1"}]}}`,
+		`{"timestamp":"2026-12-22T10:00:02.5Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-a"}}`,
+		`{"timestamp":"2026-12-22T10:01:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-b"}}`,
+		`{"timestamp":"2026-12-22T10:01:00.2Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-b","item":{"type":"UserMessage","content":[{"type":"text","text":"aborted turn"}]}}}`,
+		`{"timestamp":"2026-12-22T10:01:03Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-b"}}`,
+	}, "\n") + "\n"
+
+	p := filepath.Join(t.TempDir(), "rollout-resume.jsonl")
+	if err := os.WriteFile(p, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := New()
+	res1, err := ad.ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("first parse: %v", err)
+	}
+	if len(res1.Turns) != 2 {
+		t.Fatalf("expected 2 turns initially, got %d", len(res1.Turns))
+	}
+	if res1.Turns[0].Name != "codex.turn #1" || res1.Turns[0].Metadata["codex.turn_number"] != "1" || res1.Turns[0].TurnID != "turn-a" {
+		t.Fatalf("unexpected turn 1: %+v", res1.Turns[0])
+	}
+	if res1.Turns[1].Name != "codex.turn #2" || res1.Turns[1].Metadata["codex.turn_number"] != "2" || res1.Turns[1].TurnID != "turn-b" || !res1.Turns[1].Aborted {
+		t.Fatalf("unexpected aborted turn 2: %+v", res1.Turns[1])
+	}
+
+	// Simulate resuming the session and appending a third turn.
+	resumed := strings.Join([]string{
+		`{"timestamp":"2026-12-22T11:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-c"}}`,
+		`{"timestamp":"2026-12-22T11:00:00.2Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-c","item":{"type":"UserMessage","content":[{"type":"text","text":"resumed question"}]}}}`,
+		`{"timestamp":"2026-12-22T11:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"resumed answer"}]}}`,
+		`{"timestamp":"2026-12-22T11:00:02.5Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-c"}}`,
+	}, "\n") + "\n"
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(resumed); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	res2, err := ad.ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("second parse: %v", err)
+	}
+	if len(res2.Turns) != 3 {
+		t.Fatalf("expected 3 turns after resume, got %d", len(res2.Turns))
+	}
+	want := []struct {
+		id   string
+		name string
+		num  string
+	}{
+		{"turn-a", "codex.turn #1", "1"},
+		{"turn-b", "codex.turn #2", "2"},
+		{"turn-c", "codex.turn #3", "3"},
+	}
+	for i, w := range want {
+		got := res2.Turns[i]
+		if got.TurnID != w.id || got.Name != w.name || got.Metadata["codex.turn_number"] != w.num {
+			t.Fatalf("turn[%d]: got id=%q name=%q num=%q, want id=%q name=%q num=%q",
+				i, got.TurnID, got.Name, got.Metadata["codex.turn_number"], w.id, w.name, w.num)
+		}
 	}
 }

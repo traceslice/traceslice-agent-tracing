@@ -116,6 +116,12 @@ func TestRealNestedCursorTranscriptAndMultiTurnBufferMerge(t *testing.T) {
 	if turns[1].UserInput != "second task" || !turns[1].Aborted || turns[1].StatusMessage != "cancelled by user" {
 		t.Fatalf("unexpected turn 1: %+v", turns[1])
 	}
+	if turns[0].Name != "cursor.turn #1" || turns[0].Metadata["cursor.turn_number"] != "1" {
+		t.Fatalf("unexpected turn 0 name/meta: name=%q meta=%v", turns[0].Name, turns[0].Metadata)
+	}
+	if turns[1].Name != "cursor.turn #2" || turns[1].Metadata["cursor.turn_number"] != "2" {
+		t.Fatalf("unexpected turn 1 name/meta: name=%q meta=%v", turns[1].Name, turns[1].Metadata)
+	}
 	if len(turns[1].ToolCalls) != 1 || turns[1].ToolCalls[0].Name != "git/status" || !strings.Contains(turns[1].ToolCalls[0].Result, "clean") {
 		t.Fatalf("unexpected turn 1 tool calls: %+v", turns[1].ToolCalls)
 	}

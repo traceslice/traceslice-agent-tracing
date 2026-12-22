@@ -902,10 +902,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 	)
 
 	for i, pt := range parsedTurns {
+		turnNumber := i + 1
 		superseded := i < len(parsedTurns)-1
 		turnID := pt.turnID
 		if turnID == "" {
-			turnID = fmt.Sprintf("turn-%d", i+1)
+			turnID = fmt.Sprintf("turn-%d", turnNumber)
 		}
 
 		finalized := opts.IncludeUnfinalized ||
@@ -1029,6 +1030,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 
 		meta := map[string]string{
 			"codex.turn_id":                   turnID,
+			"codex.turn_number":               strconv.Itoa(turnNumber),
 			"codex.developer_message_count":   strconv.Itoa(pt.devMsgCount),
 			"codex.injected_context_count":    strconv.Itoa(pt.injectedCount),
 			"codex.tool_call_count":           strconv.Itoa(len(toolCalls)),
@@ -1051,7 +1053,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			AgentVersion:    cliVersion,
 			SessionID:       sessionID,
 			TurnID:          turnID,
-			Name:            "codex.turn",
+			Name:            fmt.Sprintf("codex.turn #%d", turnNumber),
 			CWD:             pt.cwd,
 			StartTime:       pt.startTime,
 			EndTime:         pt.endTime,

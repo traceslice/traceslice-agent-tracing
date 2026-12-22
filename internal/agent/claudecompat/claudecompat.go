@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
@@ -267,8 +268,14 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		return agent.ParseResult{}, err
 	}
 	for i := range res.Turns {
+		turnNumber := i + 1
 		res.Turns[i].AgentName = a.spec.AgentName
-		res.Turns[i].Name = a.spec.AgentName + ".turn"
+		res.Turns[i].Name = fmt.Sprintf("%s.turn #%d", a.spec.AgentName, turnNumber)
+		if res.Turns[i].Metadata == nil {
+			res.Turns[i].Metadata = map[string]string{}
+		}
+		delete(res.Turns[i].Metadata, claudecode.AgentName+".turn_number")
+		res.Turns[i].Metadata[a.spec.AgentName+".turn_number"] = strconv.Itoa(turnNumber)
 		for j := range res.Turns[i].LLMCalls {
 			if p := inferProvider(res.Turns[i].LLMCalls[j].Model); p != "" {
 				res.Turns[i].LLMCalls[j].Provider = p

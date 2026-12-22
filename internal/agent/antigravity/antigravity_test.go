@@ -52,6 +52,9 @@ func TestParseTranscript(t *testing.T) {
 		t.Fatalf("expected 1 turn, got %d", len(turns))
 	}
 	turn := turns[0]
+	if turn.Name != "antigravity.turn #1" || turn.Metadata["antigravity.turn_number"] != "1" {
+		t.Fatalf("unexpected turn name/meta: name=%q meta=%v", turn.Name, turn.Metadata)
+	}
 	if turn.SessionID != "conv-123" || turn.UserInput != "check git status" || turn.FinalOutput != "You are on branch main." {
 		t.Fatalf("unexpected turn: %+v", turn)
 	}
@@ -138,5 +141,36 @@ func TestParseTranscriptRealFormatGenericTimingAndSystemError(t *testing.T) {
 	}
 	if turn.ToolCalls[0].EndTime.Sub(turn.ToolCalls[0].StartTime).Seconds() != 2 {
 		t.Fatalf("expected 2s tool duration from Created At/Completed At, got %v -> %v", turn.ToolCalls[0].StartTime, turn.ToolCalls[0].EndTime)
+	}
+}
+
+func TestParseTranscriptMultiTurnNumbering(t *testing.T) {
+	lines := strings.Join([]string{
+		`{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-21T10:00:00Z","content":"first"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:00:01Z","model":"gemini-3-pro","content":"a1"}`,
+		`{"step_index":3,"type":"USER_INPUT","created_at":"2026-12-21T10:01:00Z","content":"second"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:01:01Z","model":"gemini-3-pro","content":"a2"}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "brain", "conv-multi", ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(turns))
+	}
+	if turns[0].Name != "antigravity.turn #1" || turns[0].Metadata["antigravity.turn_number"] != "1" {
+		t.Fatalf("unexpected turn 0: %+v", turns[0])
+	}
+	if turns[1].Name != "antigravity.turn #2" || turns[1].Metadata["antigravity.turn_number"] != "2" {
+		t.Fatalf("unexpected turn 1: %+v", turns[1])
 	}
 }

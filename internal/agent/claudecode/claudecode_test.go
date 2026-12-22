@@ -68,6 +68,9 @@ func TestParseTranscriptMergesStreamAndNormalizesUsage(t *testing.T) {
 		t.Fatalf("expected 1 turn (tool_result must stay in same turn), got %d", len(turns))
 	}
 	turn := turns[0]
+	if turn.Name != "claude-code.turn #1" || turn.Metadata["claude-code.turn_number"] != "1" {
+		t.Fatalf("unexpected turn name/metadata: name=%q meta=%v", turn.Name, turn.Metadata)
+	}
 	if turn.SessionID != "sess-cc-1" || turn.UserInput != "list files" || turn.FinalOutput != "Found main.go and go.mod." {
 		t.Fatalf("unexpected turn: %+v", turn)
 	}
@@ -136,5 +139,36 @@ func TestParseTranscriptFiltersLocalCommandsAndCapturesReasoningAndErrors(t *tes
 	}
 	if turn.EndTime.Format("15:04:05") != "10:00:11" {
 		t.Fatalf("expected EndTime refined by turn_duration to 10:00:11, got %v", turn.EndTime)
+	}
+	if turn.Name != "claude-code.turn #1" || turn.Metadata["claude-code.turn_number"] != "1" {
+		t.Fatalf("expected local commands not to advance turn number, got name=%q meta=%v", turn.Name, turn.Metadata)
+	}
+}
+
+func TestParseTranscriptMultiTurnNumbering(t *testing.T) {
+	transcript := strings.Join([]string{
+		`{"type":"user","uuid":"u-1","sessionId":"sess-cc-multi","timestamp":"2026-12-21T10:00:00Z","message":{"role":"user","content":"first"}}`,
+		`{"type":"assistant","uuid":"a-1","sessionId":"sess-cc-multi","timestamp":"2026-12-21T10:00:01Z","message":{"id":"msg_1","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"r1"}]}}`,
+		`{"type":"user","uuid":"u-2","sessionId":"sess-cc-multi","timestamp":"2026-12-21T10:01:00Z","message":{"role":"user","content":"second"}}`,
+		`{"type":"assistant","uuid":"a-2","sessionId":"sess-cc-multi","timestamp":"2026-12-21T10:01:02Z","message":{"id":"msg_2","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"r2"}]}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "session-multi.jsonl")
+	if err := os.WriteFile(p, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(turns))
+	}
+	if turns[0].Name != "claude-code.turn #1" || turns[0].Metadata["claude-code.turn_number"] != "1" || turns[0].TurnID != "u-1" {
+		t.Fatalf("unexpected turn 0: %+v", turns[0])
+	}
+	if turns[1].Name != "claude-code.turn #2" || turns[1].Metadata["claude-code.turn_number"] != "2" || turns[1].TurnID != "u-2" {
+		t.Fatalf("unexpected turn 1: %+v", turns[1])
 	}
 }

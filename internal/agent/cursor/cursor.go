@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -363,11 +364,12 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					AgentName:      AgentName,
 					SessionID:      sid,
 					TurnID:         fmt.Sprintf("cursor-turn-%d", turnIdx),
-					Name:           "cursor.turn",
+					Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					CWD:            ev.CWD,
 					StartTime:      ts,
 					EndTime:        ts,
 					UserInput:      ev.Prompt,
+					Metadata:       map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 					LastSourceLine: lineNo,
 				}
 			case "afterShellExecution", "afterFileEdit", "afterMCPExecution":
@@ -377,10 +379,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 						AgentName: AgentName,
 						SessionID: sid,
 						TurnID:    fmt.Sprintf("cursor-turn-%d", turnIdx),
-						Name:      "cursor.turn",
+						Name:      fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 						CWD:       ev.CWD,
 						StartTime: ts,
 						EndTime:   ts,
+						Metadata:  map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 					}
 				}
 				if tc, ok := bufferedEventToToolCall(ev, lineNo); ok {
@@ -450,10 +453,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				AgentName:      AgentName,
 				SessionID:      sid,
 				TurnID:         turnID,
-				Name:           "cursor.turn",
+				Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 				StartTime:      ts,
 				EndTime:        ts,
 				UserInput:      text,
+				Metadata:       map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 				LastSourceLine: lineNo,
 			}
 			history = appendCappedHistory(history, ir.Message{Role: "user", Content: text})
@@ -465,9 +469,10 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					AgentName: AgentName,
 					SessionID: sid,
 					TurnID:    fmt.Sprintf("cursor-turn-%d", turnIdx),
-					Name:      "cursor.turn",
+					Name:      fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					StartTime: ts,
 					EndTime:   ts,
+					Metadata:  map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 				}
 			}
 			text, thinking, toolUses := parseAssistantContent(rawContent)

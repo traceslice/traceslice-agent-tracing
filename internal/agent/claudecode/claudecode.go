@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -300,12 +301,13 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				AgentVersion:   rec.Version,
 				SessionID:      sid,
 				TurnID:         turnID,
-				Name:           "claude-code.turn",
+				Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 				CWD:            rec.CWD,
 				GitBranch:      rec.GitBranch,
 				StartTime:      ts,
 				EndTime:        ts,
 				UserInput:      text,
+				Metadata:       map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 				LastSourceLine: lineNo,
 			}
 			if !ts.IsZero() {
@@ -328,11 +330,12 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					AgentVersion: rec.Version,
 					SessionID:    sid,
 					TurnID:       fmt.Sprintf("turn-%d", turnIdx),
-					Name:         "claude-code.turn",
+					Name:         fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					CWD:          rec.CWD,
 					GitBranch:    rec.GitBranch,
 					StartTime:    ts,
 					EndTime:      ts,
+					Metadata:     map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 				}
 			}
 			if cur.ReasoningEffort == "" {

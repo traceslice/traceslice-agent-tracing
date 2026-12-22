@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"compress/gzip"
 	"context"
 	"io"
 	"log/slog"
@@ -9,9 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	collectortracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
@@ -63,5 +69,129 @@ func TestSyncFileDeduplicatesAcrossRuns(t *testing.T) {
 	}
 	if s2.NewTurns != 0 || s2.Exported != 0 || s2.DedupedTurns != 1 || hits.Load() != 1 {
 		t.Fatalf("expected 0 new turns and 1 deduped on second run, got %+v hits=%d", s2, hits.Load())
+	}
+}
+
+func TestIncrementalSyncPreservesCodexTurnNumbersAndDedup(t *testing.T) {
+	var mu sync.Mutex
+	var exportedRoots []*tracepb.Span
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			t.Errorf("gzip reader: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		raw, err := io.ReadAll(gz)
+		if err != nil {
+			t.Errorf("read gzip: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req collectortracepb.ExportTraceServiceRequest
+		if err := proto.Unmarshal(raw, &req); err != nil {
+			t.Errorf("unmarshal otlp: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		for _, rs := range req.ResourceSpans {
+			for _, ss := range rs.ScopeSpans {
+				for _, sp := range ss.Spans {
+					if len(sp.ParentSpanId) == 0 {
+						exportedRoots = append(exportedRoots, sp)
+					}
+				}
+			}
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	base := time.Now().UTC().Add(-2 * time.Minute)
+	ts := func(offset time.Duration) string {
+		return base.Add(offset).Format(time.RFC3339Nano)
+	}
+
+	turn1 := strings.Join([]string{
+		`{"timestamp":"` + ts(0) + `","type":"session_meta","payload":{"id":"sess-inc","cwd":"/tmp/demo","cli_version":"0.150.0"}}`,
+		`{"timestamp":"` + ts(time.Second) + `","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"` + ts(2*time.Second) + `","type":"event_msg","payload":{"type":"user_message","message":"first"}}`,
+		`{"timestamp":"` + ts(3*time.Second) + `","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a1"}]}}`,
+		`{"timestamp":"` + ts(4*time.Second) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}`,
+	}, "\n") + "\n"
+
+	tmp := t.TempDir()
+	rolloutPath := filepath.Join(tmp, "rollout-inc.jsonl")
+	if err := os.WriteFile(rolloutPath, []byte(turn1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Endpoint = srv.URL
+	cfg.APIKey = "ts_write_test"
+
+	store := state.OpenDir(filepath.Join(tmp, "state"))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	s1, err := syncFileWithStore(context.Background(), codex.New(), cfg, store, rolloutPath, false, agent.ParseOptions{IncludeUnfinalized: false}, logger)
+	if err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if s1.Exported != 1 || s1.DedupedTurns != 0 {
+		t.Fatalf("unexpected first sync summary: %+v", s1)
+	}
+
+	// Append aborted turn-2 and normal turn-3 (incremental / resumed session).
+	more := strings.Join([]string{
+		`{"timestamp":"` + ts(10*time.Second) + `","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"timestamp":"` + ts(11*time.Second) + `","type":"event_msg","payload":{"type":"user_message","message":"cancelled"}}`,
+		`{"timestamp":"` + ts(12*time.Second) + `","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-2"}}`,
+		`{"timestamp":"` + ts(20*time.Second) + `","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-3"}}`,
+		`{"timestamp":"` + ts(21*time.Second) + `","type":"event_msg","payload":{"type":"user_message","message":"third"}}`,
+		`{"timestamp":"` + ts(22*time.Second) + `","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a3"}]}}`,
+		`{"timestamp":"` + ts(23*time.Second) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-3"}}`,
+	}, "\n") + "\n"
+	f, err := os.OpenFile(rolloutPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(more); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	s2, err := syncFileWithStore(context.Background(), codex.New(), cfg, store, rolloutPath, false, agent.ParseOptions{IncludeUnfinalized: false}, logger)
+	if err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if s2.TotalTurns != 3 || s2.DedupedTurns != 1 || s2.NewTurns != 2 || s2.Exported != 2 {
+		t.Fatalf("unexpected second sync summary: %+v", s2)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(exportedRoots) != 3 {
+		t.Fatalf("expected 3 exported root spans total, got %d", len(exportedRoots))
+	}
+	wantNames := []string{"codex.turn #1", "codex.turn #2", "codex.turn #3"}
+	wantNums := []string{"1", "2", "3"}
+	for i, sp := range exportedRoots {
+		if sp.Name != wantNames[i] {
+			t.Fatalf("root[%d] name = %q, want %q", i, sp.Name, wantNames[i])
+		}
+		var gotNum string
+		for _, kv := range sp.Attributes {
+			if kv.Key == "traceslice.metadata.codex.turn_number" {
+				gotNum = kv.Value.GetStringValue()
+			}
+		}
+		if gotNum != wantNums[i] {
+			t.Fatalf("root[%d] traceslice.metadata.codex.turn_number = %q, want %q", i, gotNum, wantNums[i])
+		}
 	}
 }

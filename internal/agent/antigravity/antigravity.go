@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -320,10 +321,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				AgentName:      AgentName,
 				SessionID:      sessionID,
 				TurnID:         turnID,
-				Name:           "antigravity.turn",
+				Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 				StartTime:      ts,
 				EndTime:        ts,
 				UserInput:      text,
+				Metadata:       map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 				LastSourceLine: lineNo,
 			}
 			history = appendCappedHistory(history, ir.Message{Role: "user", Content: text})
@@ -335,9 +337,10 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					AgentName: AgentName,
 					SessionID: sessionID,
 					TurnID:    fmt.Sprintf("turn-%d", turnIdx),
-					Name:      "antigravity.turn",
+					Name:      fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					StartTime: ts,
 					EndTime:   ts,
+					Metadata:  map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 				}
 			}
 

@@ -70,6 +70,7 @@ func TestParseModelIORollout(t *testing.T) {
 		`{"type":"model_io","sessionId":"sess_1","turnId":"turn_1","traceId":"tr_1","requestId":"req_1","querySource":"main_turn","startedAt":"2026-12-21T10:00:00.000Z","completedAt":"2026-12-21T10:00:02.500Z","durationMs":2500,"model":{"modelId":"GLM-5.3","providerId":"account:bigmodel"},"request":{"messages":[{"role":"system","content":"You are ZCode."},{"role":"user","content":"check tests"}]},"response":{"responseId":"resp_1","modelId":"GLM-5.3","finishReason":"tool-calls","text":"Running tests.","reasoningText":"Let me run go test","toolCalls":[{"id":"call_1","name":"Bash","input":{"command":"go test ./..."}}],"usage":{"inputTokens":2000,"outputTokens":100,"totalTokens":2100,"cacheReadTokens":1500,"cacheWriteTokens":0}}}`,
 		`{"type":"model_io","sessionId":"sess_1","turnId":"turn_1","traceId":"tr_1","requestId":"req_2","querySource":"main_turn","startedAt":"2026-12-21T10:00:04.000Z","completedAt":"2026-12-21T10:00:05.000Z","durationMs":1000,"model":{"modelId":"GLM-5.3","providerId":"account:bigmodel"},"request":{"messages":[{"role":"system","content":"You are ZCode."},{"role":"user","content":"check tests"},{"role":"assistant","content":"Running tests."},{"role":"tool","toolCallId":"call_1","toolName":"Bash","isError":false,"content":"ok all packages"}]},"response":{"responseId":"resp_2","modelId":"GLM-5.3","finishReason":"stop","text":"All tests passed.","usage":{"inputTokens":2200,"outputTokens":40,"totalTokens":2240,"cacheReadTokens":1800}}}`,
 		`{"type":"model_io","sessionId":"sess_1","turnId":"turn_1","traceId":"tr_1","requestId":"req_title","querySource":"session_title","startedAt":"2026-12-21T10:00:06.000Z","completedAt":"2026-12-21T10:00:07.000Z","model":{"modelId":"GLM-5.3"},"request":{"messages":[{"role":"user","content":"generate title"}]},"response":{"finishReason":"stop","text":"Test Check Session"}}`,
+		`{"type":"model_io","sessionId":"sess_1","turnId":"turn_2","traceId":"tr_2","requestId":"req_3","querySource":"main_turn","startedAt":"2026-12-21T10:01:00.000Z","completedAt":"2026-12-21T10:01:01.000Z","durationMs":1000,"model":{"modelId":"GLM-5.3","providerId":"account:bigmodel"},"request":{"messages":[{"role":"user","content":"follow up"}]},"response":{"responseId":"resp_3","modelId":"GLM-5.3","finishReason":"stop","text":"Done."}}`,
 	}, "\n")
 
 	p := filepath.Join(t.TempDir(), "model-io-sess_1.jsonl")
@@ -81,10 +82,16 @@ func TestParseModelIORollout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTranscript: %v", err)
 	}
-	if len(turns) != 1 {
-		t.Fatalf("expected 1 turn, got %d", len(turns))
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(turns))
 	}
 	turn := turns[0]
+	if turn.Name != "zcode.turn #1" || turn.Metadata["zcode.turn_number"] != "1" || turn.Metadata["zcode_trace_id"] != "tr_1" {
+		t.Fatalf("unexpected turn 0 name/meta: name=%q meta=%v", turn.Name, turn.Metadata)
+	}
+	if turns[1].Name != "zcode.turn #2" || turns[1].Metadata["zcode.turn_number"] != "2" || turns[1].Metadata["zcode_trace_id"] != "tr_2" {
+		t.Fatalf("unexpected turn 1 name/meta: name=%q meta=%v", turns[1].Name, turns[1].Metadata)
+	}
 	if turn.SessionID != "sess_1" || turn.TurnID != "turn_1" || turn.UserInput != "check tests" || turn.FinalOutput != "All tests passed." {
 		t.Fatalf("unexpected turn: %+v", turn)
 	}
