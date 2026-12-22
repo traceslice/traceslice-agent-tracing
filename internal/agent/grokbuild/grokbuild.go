@@ -619,6 +619,7 @@ type bufferedTurn struct {
 	Model       string
 	LLMEndTimes []time.Time
 	LLMUsages   []ir.TokenUsage
+	StopUsage   *ir.TokenUsage
 	Tools       []ir.ToolCall
 }
 
@@ -682,8 +683,12 @@ func mergeBufferedTurns(turns []ir.Turn, buffered []bufferedTurn) {
 		if bt.Model != "" {
 			applyModelToTurn(t, bt.Model)
 		}
-		if len(bt.LLMUsages) > 0 {
-			applyUsagesToTurn(t, bt.LLMUsages)
+		usages := bt.LLMUsages
+		if len(usages) == 0 && bt.StopUsage != nil {
+			usages = []ir.TokenUsage{*bt.StopUsage}
+		}
+		if len(usages) > 0 {
+			applyUsagesToTurn(t, usages)
 		}
 		if len(bt.Tools) > 0 {
 			mergeToolCallsIntoTurn(t, bt.Tools, true)
@@ -788,27 +793,115 @@ func canonicalToolName(name string) string {
 	}
 }
 
+func canonicalToolNameWithArgs(name, args string) string {
+	canon := canonicalToolName(name)
+	if canon == "grep" {
+		// Grok Build internally implements Glob via Grep(pattern="", glob="**/...", output_mode="files_with_matches")
+		// in postToolUse hooks, while the transcript records the tool_use as "Glob".
+		var m map[string]any
+		if json.Unmarshal([]byte(args), &m) == nil {
+			pat, _ := m["pattern"].(string)
+			glob, _ := m["glob"].(string)
+			mode, _ := m["output_mode"].(string)
+			if strings.TrimSpace(pat) == "" && (strings.TrimSpace(glob) != "" || mode == "files_with_matches") {
+				return "glob"
+			}
+		}
+	}
+	return canon
+}
+
+func normalizeGlobPattern(p string) string {
+	p = strings.TrimSpace(p)
+	for strings.HasPrefix(p, "**/") {
+		p = strings.TrimPrefix(p, "**/")
+	}
+	return p
+}
+
+func extractToolMatchKey(canon, args string) string {
+	args = strings.TrimSpace(args)
+	if args == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(args), &m) != nil {
+		if canon == "shell" || canon == "read" || canon == "edit" {
+			return args
+		}
+		return ""
+	}
+	strField := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	switch canon {
+	case "read", "edit":
+		if p := strField("path", "file_path", "filePath", "target_file", "file"); p != "" {
+			return filepath.Clean(p)
+		}
+	case "glob":
+		if g := strField("glob_pattern", "glob", "pattern"); g != "" {
+			return normalizeGlobPattern(g)
+		}
+	case "grep":
+		if p := strField("pattern", "query"); p != "" {
+			return p + "|" + normalizeGlobPattern(strField("glob", "path"))
+		}
+	case "shell":
+		if c := strField("command", "cmd"); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
 // mergeToolCallsIntoTurn enriches transcript-parsed ToolCalls with Result/Error/Timing from
-// incoming tool records (matched by CallID or canonical tool name in sequence).
+// incoming tool records, matching by CallID, then by (canonical tool name + argument key)
+// so out-of-order parallel tool completions never swap outputs, and finally by sequential name.
 // If appendUnmatched is true (for buffered hook events), any unmatched incoming tools are appended.
 func mergeToolCallsIntoTurn(t *ir.Turn, incoming []ir.ToolCall, appendUnmatched bool) {
 	used := make([]bool, len(t.ToolCalls))
+	dstCanon := make([]string, len(t.ToolCalls))
+	dstKey := make([]string, len(t.ToolCalls))
+	for i := range t.ToolCalls {
+		dstCanon[i] = canonicalToolNameWithArgs(t.ToolCalls[i].Name, t.ToolCalls[i].Arguments)
+		dstKey[i] = extractToolMatchKey(dstCanon[i], t.ToolCalls[i].Arguments)
+	}
+
 	for _, inc := range incoming {
 		matchedIdx := -1
+		incID := firstLineID(inc.CallID)
+		incCanon := canonicalToolNameWithArgs(inc.Name, inc.Arguments)
+		incKey := extractToolMatchKey(incCanon, inc.Arguments)
+
 		// 1. Exact CallID match.
-		if inc.CallID != "" {
+		if incID != "" {
 			for i := range t.ToolCalls {
-				if !used[i] && t.ToolCalls[i].CallID == inc.CallID {
+				if !used[i] && firstLineID(t.ToolCalls[i].CallID) == incID {
 					matchedIdx = i
 					break
 				}
 			}
 		}
-		// 2. Canonical tool name sequential match.
-		if matchedIdx < 0 {
-			incCanon := canonicalToolName(inc.Name)
+		// 2. Canonical tool name + argument key match (handles concurrent out-of-order completion
+		//    and Grok Build's Glob-as-Grep postToolUse mapping).
+		if matchedIdx < 0 && incKey != "" {
 			for i := range t.ToolCalls {
-				if !used[i] && canonicalToolName(t.ToolCalls[i].Name) == incCanon {
+				if !used[i] && dstCanon[i] == incCanon && dstKey[i] == incKey {
+					matchedIdx = i
+					break
+				}
+			}
+		}
+		// 3. Fallback: canonical tool name sequential match.
+		if matchedIdx < 0 {
+			for i := range t.ToolCalls {
+				if !used[i] && dstCanon[i] == incCanon {
 					matchedIdx = i
 					break
 				}
@@ -840,13 +933,60 @@ func mergeToolCallsIntoTurn(t *ir.Turn, incoming []ir.ToolCall, appendUnmatched 
 		if appendUnmatched {
 			t.ToolCalls = append(t.ToolCalls, inc)
 			used = append(used, true)
+			dstCanon = append(dstCanon, incCanon)
+			dstKey = append(dstKey, incKey)
+		}
+	}
+}
+
+// rebuildLLMInputs reconstructs each LLMCall's Input message history across turns,
+// injecting role="tool" messages (with populated results from postToolUse / state.vscdb)
+// immediately after every assistant message that emitted tool_calls.
+func rebuildLLMInputs(turns []ir.Turn) {
+	var history []ir.Message
+	for i := range turns {
+		t := &turns[i]
+		if strings.TrimSpace(t.UserInput) != "" {
+			history = appendCappedHistory(history, ir.Message{
+				Role:    "user",
+				Content: t.UserInput,
+			})
+		}
+		toolByID := make(map[string]ir.ToolCall, len(t.ToolCalls))
+		for _, tc := range t.ToolCalls {
+			if tc.CallID != "" {
+				toolByID[tc.CallID] = tc
+			}
+		}
+		for j := range t.LLMCalls {
+			lc := &t.LLMCalls[j]
+			lc.Input = cloneMessages(history)
+			for _, outMsg := range lc.Output {
+				history = appendCappedHistory(history, outMsg)
+				for _, mtc := range outMsg.ToolCalls {
+					content := ""
+					if tc, ok := toolByID[mtc.ID]; ok {
+						content = tc.Result
+						if content == "" && tc.ErrorMessage != "" {
+							content = tc.ErrorMessage
+						}
+					}
+					history = appendCappedHistory(history, ir.Message{
+						Role:       "tool",
+						ToolCallID: mtc.ID,
+						Content:    content,
+					})
+				}
+			}
 		}
 	}
 }
 
 // finalizeTurns reconstructs missing LLMCall/ToolCall timestamps within each turn's
-// [StartTime, EndTime] window so spans have realistic non-zero durations when turn bounds exist.
+// [StartTime, EndTime] window so spans have realistic non-zero durations when turn bounds exist,
+// and rebuilds LLMCall.Input histories to include tool result messages populated by hooks/state.vscdb.
 func finalizeTurns(turns []ir.Turn) {
+	rebuildLLMInputs(turns)
 	for i := range turns {
 		t := &turns[i]
 		// Ensure turn bounds encompass all child spans.
@@ -1086,11 +1226,18 @@ func (a *Adapter) readBufferedTurns(path string) []bufferedTurn {
 			if !ts.IsZero() && ts.After(cur.EndTime) {
 				cur.EndTime = ts
 			}
-			if ev.HookEventName == "afterAgentResponse" && !ts.IsZero() {
-				cur.LLMEndTimes = append(cur.LLMEndTimes, ts)
-			}
-			if ev.Usage != nil && !isEmptyUsage(*ev.Usage) {
-				cur.LLMUsages = append(cur.LLMUsages, *ev.Usage)
+			if ev.HookEventName == "afterAgentResponse" {
+				if !ts.IsZero() {
+					cur.LLMEndTimes = append(cur.LLMEndTimes, ts)
+				}
+				if ev.Usage != nil && !isEmptyUsage(*ev.Usage) {
+					cur.LLMUsages = append(cur.LLMUsages, *ev.Usage)
+				}
+			} else if ev.HookEventName == "stop" {
+				if ev.Usage != nil && !isEmptyUsage(*ev.Usage) {
+					u := *ev.Usage
+					cur.StopUsage = &u
+				}
 			}
 			continue
 		}
@@ -1126,7 +1273,7 @@ func bufferedEventToToolCall(ev bufferedRecord, lineNo int) (ir.ToolCall, bool) 
 		if name == "" {
 			name = "tool"
 		}
-		callID := ev.ToolUseID
+		callID := firstLineID(ev.ToolUseID)
 		if callID == "" {
 			callID = fmt.Sprintf("tool-%d", lineNo)
 		}
