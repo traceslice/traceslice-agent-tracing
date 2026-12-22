@@ -15,8 +15,8 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/antigravity"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
-	"github.com/traceslice/traceslice-agent-tracing/internal/agent/cursor"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dsh"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/grokbuild"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
@@ -36,8 +36,8 @@ func main() {
 		antigravity.New(),
 		claudecode.New(),
 		codex.New(),
-		cursor.New(),
 		dsh.New(),
+		grokbuild.New(),
 		qodercn.New(),
 		workbuddy.New(),
 		zcode.New(),

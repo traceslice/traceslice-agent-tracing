@@ -1,4 +1,4 @@
-package cursor
+package grokbuild
 
 import (
 	"bufio"
@@ -19,36 +19,38 @@ import (
 )
 
 const (
-	AgentName       = "cursor"
-	hookSubcommand  = "hook cursor"
-	maxHistoryChars = 128 * 1024
+	AgentName            = "grok-build"
+	hookSubcommand       = "hook grok-build"
+	legacyHookSubcommand = "hook cursor"
+	maxHistoryChars      = 128 * 1024
 )
 
 var (
-	cursorHookEvents = []string{
+	grokBuildHookEvents = []string{
 		"beforeSubmitPrompt",
 		"afterShellExecution",
 		"afterFileEdit",
 		"afterMCPExecution",
 		"stop",
 	}
-	cursorTimestampTagRe = regexp.MustCompile(`(?s)^\s*<timestamp>(.*?)</timestamp>\s*`)
-	cursorUserQueryTagRe = regexp.MustCompile(`(?s)<user_query>(.*?)</user_query>`)
+	grokBuildTimestampTagRe = regexp.MustCompile(`(?s)^\s*<timestamp>(.*?)</timestamp>\s*`)
+	grokBuildUserQueryTagRe = regexp.MustCompile(`(?s)<user_query>(.*?)</user_query>`)
 )
 
-// Adapter implements agent.ContextualTranscriptAdapter for Cursor Agent.
-// Cursor emits intermediate tool events across multiple hooks (beforeSubmitPrompt,
-// afterShellExecution, afterFileEdit, afterMCPExecution) and finalizes on `stop`.
+// Adapter implements agent.ContextualTranscriptAdapter for Grok Build (formerly Cursor).
+// Grok Build desktop app uses ~/.cursor/hooks.json (project: .cursor/hooks.json) and emits
+// intermediate tool events across multiple hooks (beforeSubmitPrompt, afterShellExecution,
+// afterFileEdit, afterMCPExecution), finalizing on `stop`.
 // Intermediate hooks append quickly to a local per-conversation JSONL buffer;
-// `stop` merges buffered tool events with Cursor's transcript into full IR turns.
+// `stop` merges buffered tool events with Grok Build's transcript into full IR turns.
 type Adapter struct {
 	// HomeDir overrides os.UserHomeDir() in tests.
 	HomeDir string
-	// BufferDir overrides ~/.traceslice/state/cursor-events in tests.
+	// BufferDir overrides ~/.traceslice/state/grok-build-events in tests.
 	BufferDir string
 }
 
-// New returns a Cursor adapter.
+// New returns a Grok Build adapter.
 func New() *Adapter {
 	return &Adapter{}
 }
@@ -56,7 +58,7 @@ func New() *Adapter {
 func (a *Adapter) Name() string     { return AgentName }
 func (a *Adapter) Mode() agent.Mode { return agent.ModeHookTranscript }
 
-// HookStdout returns an empty JSON object for Cursor's observational/stop hooks.
+// HookStdout returns an empty JSON object for Grok Build's observational/stop hooks.
 func (a *Adapter) HookStdout() string {
 	return "{}\n"
 }
@@ -91,10 +93,14 @@ func (a *Adapter) bufferDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(stateDir, "cursor-events"), nil
+	return filepath.Join(stateDir, "grok-build-events"), nil
 }
 
-// Install registers Cursor v1 lifecycle hooks in ~/.cursor/hooks.json (or <project>/.cursor/hooks.json)
+func isOurHookCommand(cmd string) bool {
+	return strings.Contains(cmd, hookSubcommand) || strings.Contains(cmd, legacyHookSubcommand)
+}
+
+// Install registers Grok Build v1 lifecycle hooks in ~/.cursor/hooks.json (or <project>/.cursor/hooks.json)
 // while preserving any existing user hooks.
 func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error) {
 	path, err := a.hooksPath(opts)
@@ -102,7 +108,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		return agent.InstallResult{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return agent.InstallResult{}, fmt.Errorf("create cursor dir: %w", err)
+		return agent.InstallResult{}, fmt.Errorf("create grok-build hooks dir: %w", err)
 	}
 
 	root, err := readJSONMap(path)
@@ -118,17 +124,17 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	}
 
 	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
-	for _, evName := range cursorHookEvents {
-		entries := decodeCursorHooks(hooksMap[evName])
+	for _, evName := range grokBuildHookEvents {
+		entries := decodeHooks(hooksMap[evName])
 		updated := false
 		for i := range entries {
-			if strings.Contains(entries[i].Command, hookSubcommand) {
+			if isOurHookCommand(entries[i].Command) {
 				entries[i].Command = cmd
 				updated = true
 			}
 		}
 		if !updated {
-			entries = append(entries, cursorHookEntry{Command: cmd})
+			entries = append(entries, hookEntry{Command: cmd})
 		}
 		hooksMap[evName] = entries
 	}
@@ -140,7 +146,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	return agent.InstallResult{
 		ConfigPath: path,
 		Notes: []string{
-			"Registered Cursor lifecycle hooks (beforeSubmitPrompt, afterShellExecution, afterFileEdit, afterMCPExecution, stop) in " + path,
+			"Registered Grok Build lifecycle hooks (beforeSubmitPrompt, afterShellExecution, afterFileEdit, afterMCPExecution, stop) in " + path,
 		},
 	}, nil
 }
@@ -159,11 +165,11 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 	if hooksMap == nil {
 		return nil
 	}
-	for _, evName := range cursorHookEvents {
-		entries := decodeCursorHooks(hooksMap[evName])
-		var kept []cursorHookEntry
+	for _, evName := range grokBuildHookEvents {
+		entries := decodeHooks(hooksMap[evName])
+		var kept []hookEntry
 		for _, e := range entries {
-			if !strings.Contains(e.Command, hookSubcommand) {
+			if !isOurHookCommand(e.Command) {
 				kept = append(kept, e)
 			}
 		}
@@ -177,7 +183,7 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 	return writeJSONMap(path, root)
 }
 
-// Check verifies whether Cursor's `stop` hook is registered in hooks.json.
+// Check verifies whether Grok Build's `stop` hook is registered in hooks.json.
 func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	path, err := a.hooksPath(opts)
 	if err != nil {
@@ -189,26 +195,26 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	}
 	hooksMap, _ := root["hooks"].(map[string]any)
 	if hooksMap == nil {
-		return agent.CheckResult{ConfigPath: path, Detail: "Cursor hooks not registered"}
+		return agent.CheckResult{ConfigPath: path, Detail: "Grok Build hooks not registered"}
 	}
-	for _, e := range decodeCursorHooks(hooksMap["stop"]) {
+	for _, e := range decodeHooks(hooksMap["stop"]) {
 		if strings.Contains(e.Command, hookSubcommand) {
-			return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Cursor lifecycle hooks registered"}
+			return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Grok Build lifecycle hooks registered"}
 		}
 	}
-	return agent.CheckResult{ConfigPath: path, Detail: "Cursor stop hook not registered"}
+	return agent.CheckResult{ConfigPath: path, Detail: "Grok Build stop hook not registered"}
 }
 
-// ParseHookStdin decodes Cursor's hook stdin JSON payload.
+// ParseHookStdin decodes Grok Build's hook stdin JSON payload.
 // For non-stop intermediate events (beforeSubmitPrompt / afterShellExecution / afterFileEdit / afterMCPExecution),
 // it immediately buffers the event to disk and sets EventName so the collector skips exporting until `stop`.
 func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return agent.HookEvent{}, nil
 	}
-	var raw cursorRawEvent
+	var raw rawEvent
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return agent.HookEvent{}, fmt.Errorf("parse cursor hook stdin: %w", err)
+		return agent.HookEvent{}, fmt.Errorf("parse grok-build hook stdin: %w", err)
 	}
 
 	sid := firstNonEmpty(raw.ConversationID, raw.SessionID)
@@ -218,8 +224,8 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 		cwd = raw.WorkspaceRoots[0]
 	}
 
-	// Buffer every Cursor intermediate hook event so `stop` can merge prompt timestamps + tool outputs
-	// even when Cursor's transcript omits shell/MCP outputs or timestamps.
+	// Buffer every intermediate hook event so `stop` can merge prompt timestamps + tool outputs
+	// even when Grok Build's transcript omits shell/MCP outputs or timestamps.
 	if sid != "" && evName != "" && evName != "stop" {
 		_ = a.appendBufferedEvent(sid, cwd, raw)
 	}
@@ -233,17 +239,17 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	}, nil
 }
 
-// ShouldExportHookEvent returns true only on Cursor's `stop` event; intermediate hooks only buffer locally.
+// ShouldExportHookEvent returns true only on Grok Build's `stop` event; intermediate hooks only buffer locally.
 func (a *Adapter) ShouldExportHookEvent(ev agent.HookEvent) bool {
 	return !IsIntermediateEvent(ev.EventName)
 }
 
-// IsIntermediateEvent reports whether a Cursor hook event should only buffer and not trigger export yet.
+// IsIntermediateEvent reports whether a Grok Build hook event should only buffer and not trigger export yet.
 func IsIntermediateEvent(evName string) bool {
 	return evName != "" && evName != "stop"
 }
 
-// ResolveTranscript locates either the Cursor transcript file or our buffered event file for this conversation.
+// ResolveTranscript locates either the Grok Build transcript file or our buffered event file for this conversation.
 func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 	if ev.TranscriptPath != "" {
 		if _, err := os.Stat(ev.TranscriptPath); err == nil {
@@ -252,23 +258,27 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 	}
 
 	if home, err := a.homeDir(); err == nil {
-		root := filepath.Join(home, ".cursor", "projects")
 		var candidates []string
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".jsonl") {
+		for _, root := range []string{
+			filepath.Join(home, ".cursor", "projects"),
+			filepath.Join(home, ".grok", "projects"),
+		} {
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() || !strings.HasSuffix(p, ".jsonl") {
+					return nil
+				}
+				if !strings.Contains(p, "agent-transcripts") {
+					return nil
+				}
+				if strings.Contains(p, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
+					return nil
+				}
+				if ev.SessionID == "" || strings.Contains(filepath.Base(p), ev.SessionID) {
+					candidates = append(candidates, p)
+				}
 				return nil
-			}
-			if !strings.Contains(p, "agent-transcripts") {
-				return nil
-			}
-			if strings.Contains(p, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
-				return nil
-			}
-			if ev.SessionID == "" || strings.Contains(filepath.Base(p), ev.SessionID) {
-				candidates = append(candidates, p)
-			}
-			return nil
-		})
+			})
+		}
 		if len(candidates) > 0 {
 			sort.Slice(candidates, func(i, j int) bool {
 				ii, err1 := os.Stat(candidates[i])
@@ -282,7 +292,7 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 		}
 	}
 
-	// Fallback: synthesize turns purely from buffered Cursor hook events.
+	// Fallback: synthesize turns purely from buffered Grok Build hook events.
 	if ev.SessionID != "" {
 		if bufPath, err := a.bufferFilePath(ev.SessionID); err == nil {
 			if _, err := os.Stat(bufPath); err == nil {
@@ -290,10 +300,10 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf("no cursor transcript or event buffer found for conversation %q", ev.SessionID)
+	return "", fmt.Errorf("no grok-build transcript or event buffer found for conversation %q", ev.SessionID)
 }
 
-// ParseTranscript parses a Cursor transcript JSONL (or buffered hook event JSONL)
+// ParseTranscript parses a Grok Build transcript JSONL (or buffered hook event JSONL)
 // and merges any buffered shell/file-edit/MCP tool events into the corresponding IR turns.
 func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 	res, err := a.ParseTranscriptWithOptions(path, agent.ParseOptions{IncludeUnfinalized: true})
@@ -303,11 +313,11 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 	return res.Turns, nil
 }
 
-// ParseTranscriptWithOptions parses a Cursor transcript JSONL with diagnostic logging.
+// ParseTranscriptWithOptions parses a Grok Build transcript JSONL with diagnostic logging.
 func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return agent.ParseResult{}, fmt.Errorf("open cursor transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("open grok-build transcript %s: %w", path, err)
 	}
 	defer f.Close()
 
@@ -349,8 +359,8 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			continue
 		}
 
-		// 1. Try buffered Cursor hook event first.
-		var ev cursorBufferedRecord
+		// 1. Try buffered Grok Build hook event first.
+		var ev bufferedRecord
 		if json.Unmarshal([]byte(line), &ev) == nil && ev.HookEventName != "" {
 			ts := parseTimestamp(ev.Timestamp)
 			if ev.ConversationID != "" {
@@ -363,7 +373,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				cur = &ir.Turn{
 					AgentName:      AgentName,
 					SessionID:      sid,
-					TurnID:         fmt.Sprintf("cursor-turn-%d", turnIdx),
+					TurnID:         fmt.Sprintf("grok-build-turn-%d", turnIdx),
 					Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					CWD:            ev.CWD,
 					StartTime:      ts,
@@ -378,7 +388,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					cur = &ir.Turn{
 						AgentName: AgentName,
 						SessionID: sid,
-						TurnID:    fmt.Sprintf("cursor-turn-%d", turnIdx),
+						TurnID:    fmt.Sprintf("grok-build-turn-%d", turnIdx),
 						Name:      fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 						CWD:       ev.CWD,
 						StartTime: ts,
@@ -397,11 +407,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			continue
 		}
 
-		// 2. Parse Cursor transcript line: supports both real nested {role, message: {content: [...]}}
+		// 2. Parse Grok Build transcript line: supports both real nested {role, message: {content: [...]}}
 		//    + {type: "turn_ended", status, error} and flat {id, role, model, timestamp, content}.
-		var msg cursorTranscriptLine
+		var msg transcriptLine
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
-			warn("cursor: skipping malformed JSONL line", "file", filepath.Base(path), "line", lineNo, "err", err)
+			warn("grok-build: skipping malformed JSONL line", "file", filepath.Base(path), "line", lineNo, "err", err)
 			continue
 		}
 
@@ -436,7 +446,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		switch strings.ToLower(msg.Role) {
 		case "user":
 			rawText := flattenMessageContent(rawContent)
-			embeddedTS, text := cleanCursorUserText(rawText)
+			embeddedTS, text := cleanUserText(rawText)
 			if ts.IsZero() && !embeddedTS.IsZero() {
 				ts = embeddedTS
 			}
@@ -447,7 +457,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			turnIdx++
 			turnID := msg.ID
 			if turnID == "" {
-				turnID = fmt.Sprintf("cursor-turn-%d", turnIdx)
+				turnID = fmt.Sprintf("grok-build-turn-%d", turnIdx)
 			}
 			cur = &ir.Turn{
 				AgentName:      AgentName,
@@ -468,7 +478,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				cur = &ir.Turn{
 					AgentName: AgentName,
 					SessionID: sid,
-					TurnID:    fmt.Sprintf("cursor-turn-%d", turnIdx),
+					TurnID:    fmt.Sprintf("grok-build-turn-%d", turnIdx),
 					Name:      fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					StartTime: ts,
 					EndTime:   ts,
@@ -492,7 +502,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			for i, tu := range toolUses {
 				callID := tu.ID
 				if callID == "" {
-					callID = fmt.Sprintf("cursor-tc-%d-%d", lineNo, i)
+					callID = fmt.Sprintf("grok-build-tc-%d-%d", lineNo, i)
 				}
 				outMsg.ToolCalls = append(outMsg.ToolCalls, ir.MessageToolCall{
 					ID:        callID,
@@ -509,7 +519,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			}
 
 			cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
-				ID:           fmt.Sprintf("cursor-llm-%d", lineNo),
+				ID:           fmt.Sprintf("grok-build-llm-%d", lineNo),
 				Provider:     inferProvider(model),
 				Model:        model,
 				StartTime:    ts,
@@ -530,11 +540,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return agent.ParseResult{}, fmt.Errorf("scan cursor transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("scan grok-build transcript %s: %w", path, err)
 	}
 	flushTurn()
 
-	// If we parsed a Cursor transcript file (not the buffer itself), merge buffered hook events per-turn.
+	// If we parsed a Grok Build transcript file (not the buffer itself), merge buffered hook events per-turn.
 	if bufPath, err := a.bufferFilePath(sid); err == nil && bufPath != path {
 		if bufferedTurns := a.readBufferedTurns(bufPath); len(bufferedTurns) > 0 && len(turns) > 0 {
 			mergeBufferedTurns(turns, bufferedTurns)
@@ -587,7 +597,7 @@ func (a *Adapter) bufferFilePath(sessionID string) (string, error) {
 	return filepath.Join(dir, safe+".jsonl"), nil
 }
 
-func (a *Adapter) appendBufferedEvent(sessionID, cwd string, raw cursorRawEvent) error {
+func (a *Adapter) appendBufferedEvent(sessionID, cwd string, raw rawEvent) error {
 	p, err := a.bufferFilePath(sessionID)
 	if err != nil {
 		return err
@@ -606,7 +616,7 @@ func (a *Adapter) appendBufferedEvent(sessionID, cwd string, raw cursorRawEvent)
 	if summary == "" && len(raw.Edits) > 0 {
 		summary = fmt.Sprintf("%d edit(s)", len(raw.Edits))
 	}
-	rec := cursorBufferedRecord{
+	rec := bufferedRecord{
 		Timestamp:      time.Now().UTC().Format(time.RFC3339Nano),
 		ConversationID: sessionID,
 		HookEventName:  firstNonEmpty(raw.HookEventName, raw.Event),
@@ -649,7 +659,7 @@ func (a *Adapter) readBufferedTurns(path string) []bufferedTurn {
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
-		var ev cursorBufferedRecord
+		var ev bufferedRecord
 		if json.Unmarshal(scanner.Bytes(), &ev) != nil {
 			continue
 		}
@@ -681,7 +691,7 @@ func (a *Adapter) readBufferedTurns(path string) []bufferedTurn {
 	return turns
 }
 
-func bufferedEventToToolCall(ev cursorBufferedRecord, lineNo int) (ir.ToolCall, bool) {
+func bufferedEventToToolCall(ev bufferedRecord, lineNo int) (ir.ToolCall, bool) {
 	endTS := parseTimestamp(ev.Timestamp)
 	startTS := endTS
 	if !endTS.IsZero() && ev.DurationMs > 0 {
@@ -735,11 +745,11 @@ func bufferedEventToToolCall(ev cursorBufferedRecord, lineNo int) (ir.ToolCall, 
 	}
 }
 
-type cursorHookEntry struct {
+type hookEntry struct {
 	Command string `json:"command"`
 }
 
-type cursorRawEvent struct {
+type rawEvent struct {
 	ConversationID string            `json:"conversation_id"`
 	SessionID      string            `json:"session_id"`
 	GenerationID   string            `json:"generation_id"`
@@ -766,7 +776,7 @@ type cursorRawEvent struct {
 	ResultJSON     json.RawMessage   `json:"result_json"`
 }
 
-type cursorBufferedRecord struct {
+type bufferedRecord struct {
 	Timestamp      string          `json:"timestamp"`
 	ConversationID string          `json:"conversation_id"`
 	HookEventName  string          `json:"hook_event_name"`
@@ -783,19 +793,19 @@ type cursorBufferedRecord struct {
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
 }
 
-type cursorTranscriptLine struct {
-	ID        string                 `json:"id"`
-	Type      string                 `json:"type"`
-	Role      string                 `json:"role"`
-	Model     string                 `json:"model"`
-	Timestamp string                 `json:"timestamp"`
-	Status    string                 `json:"status"`
-	Error     json.RawMessage        `json:"error"`
-	Content   json.RawMessage        `json:"content"`
-	Message   *cursorTranscriptInner `json:"message"`
+type transcriptLine struct {
+	ID        string           `json:"id"`
+	Type      string           `json:"type"`
+	Role      string           `json:"role"`
+	Model     string           `json:"model"`
+	Timestamp string           `json:"timestamp"`
+	Status    string           `json:"status"`
+	Error     json.RawMessage  `json:"error"`
+	Content   json.RawMessage  `json:"content"`
+	Message   *transcriptInner `json:"message"`
 }
 
-type cursorTranscriptInner struct {
+type transcriptInner struct {
 	Model   string          `json:"model"`
 	Content json.RawMessage `json:"content"`
 }
@@ -848,13 +858,13 @@ func parseAssistantContent(raw json.RawMessage) (string, string, []parsedToolUse
 	return strings.Join(texts, "\n"), strings.Join(thinkings, "\n"), toolUses
 }
 
-func cleanCursorUserText(s string) (time.Time, string) {
+func cleanUserText(s string) (time.Time, string) {
 	var ts time.Time
-	if m := cursorTimestampTagRe.FindStringSubmatch(s); len(m) == 2 {
+	if m := grokBuildTimestampTagRe.FindStringSubmatch(s); len(m) == 2 {
 		ts = parseHumanTimestamp(strings.TrimSpace(m[1]))
 		s = strings.TrimSpace(s[len(m[0]):])
 	}
-	if m := cursorUserQueryTagRe.FindStringSubmatch(s); len(m) == 2 {
+	if m := grokBuildUserQueryTagRe.FindStringSubmatch(s); len(m) == 2 {
 		s = strings.TrimSpace(m[1])
 	}
 	return ts, strings.TrimSpace(s)
@@ -994,7 +1004,7 @@ func quoteShellPath(p string) string {
 	return p
 }
 
-func decodeCursorHooks(v any) []cursorHookEntry {
+func decodeHooks(v any) []hookEntry {
 	if v == nil {
 		return nil
 	}
@@ -1002,7 +1012,7 @@ func decodeCursorHooks(v any) []cursorHookEntry {
 	if err != nil {
 		return nil
 	}
-	var out []cursorHookEntry
+	var out []hookEntry
 	_ = json.Unmarshal(b, &out)
 	return out
 }

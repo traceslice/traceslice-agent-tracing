@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Cursor**, **Antigravity**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Grok Build** (formerly Cursor), **Antigravity**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
 
 ## Why?
 
@@ -25,7 +25,7 @@ Modern CLI and desktop AI agents maintain rich multi-turn sessions, tool calls, 
 | Supported | **Claude Code** (`claude-code`) | Lifecycle Hook + Session JSONL transcript (`hook-transcript`) |
 | Supported | **DeepSeek Harness** (`dsh`) | Native runtime OTel plugin (`@loongsuite/dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
-| Supported | **Cursor** (`cursor`) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop`) + transcript merge (`hook-transcript`) |
+| Supported | **Grok Build** (`grok-build`, formerly Cursor) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop` via `~/.cursor/hooks.json`) + transcript merge (`hook-transcript`) |
 | Supported | **WorkBuddy** (`workbuddy`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **Qoder CN** (`qoder-cn`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **ZCode** (`zcode`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |

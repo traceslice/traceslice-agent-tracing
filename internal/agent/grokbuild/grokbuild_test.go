@@ -1,4 +1,4 @@
-package cursor
+package grokbuild
 
 import (
 	"os"
@@ -32,7 +32,7 @@ func TestBufferAndMergeWithTranscript(t *testing.T) {
 	tmp := t.TempDir()
 	ad := &Adapter{HomeDir: tmp, BufferDir: filepath.Join(tmp, "buf")}
 
-	// Simulate intermediate Cursor hooks buffering events.
+	// Simulate intermediate Grok Build hooks buffering events.
 	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-cur-1","hook_event_name":"beforeSubmitPrompt","prompt":"run tests"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestBufferAndMergeWithTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate Cursor transcript file for the same conversation.
+	// Simulate Grok Build transcript file for the same conversation.
 	tp := filepath.Join(tmp, "conv-cur-1.jsonl")
 	transcript := strings.Join([]string{
 		`{"id":"m1","role":"user","timestamp":"2026-12-21T10:00:00Z","content":"run tests"}`,
@@ -65,11 +65,11 @@ func TestBufferAndMergeWithTranscript(t *testing.T) {
 	}
 }
 
-func TestRealNestedCursorTranscriptAndMultiTurnBufferMerge(t *testing.T) {
+func TestRealNestedGrokBuildTranscriptAndMultiTurnBufferMerge(t *testing.T) {
 	tmp := t.TempDir()
 	ad := &Adapter{HomeDir: tmp, BufferDir: filepath.Join(tmp, "buf")}
 
-	// Turn 1 buffered hooks (using real Cursor v1 spec fields: stdout/stderr/duration/edits/result_json)
+	// Turn 1 buffered hooks (using real Grok Build / Cursor v1 spec fields: stdout/stderr/duration/edits/result_json)
 	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-real-1","hook_event_name":"beforeSubmitPrompt","cwd":"/tmp/proj","prompt":"first task"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestRealNestedCursorTranscriptAndMultiTurnBufferMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Real Cursor nested transcript format (role + message.content + turn_ended)
+	// Real Grok Build nested transcript format (role + message.content + turn_ended)
 	tp := filepath.Join(tmp, "conv-real-1.jsonl")
 	transcript := strings.Join([]string{
 		`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Tuesday, Sep 1, 2026, 11:23 PM</timestamp>\nfirst task"}]}}`,
@@ -116,10 +116,10 @@ func TestRealNestedCursorTranscriptAndMultiTurnBufferMerge(t *testing.T) {
 	if turns[1].UserInput != "second task" || !turns[1].Aborted || turns[1].StatusMessage != "cancelled by user" {
 		t.Fatalf("unexpected turn 1: %+v", turns[1])
 	}
-	if turns[0].Name != "cursor.turn #1" || turns[0].Metadata["cursor.turn_number"] != "1" {
+	if turns[0].Name != "grok-build.turn #1" || turns[0].Metadata["grok-build.turn_number"] != "1" {
 		t.Fatalf("unexpected turn 0 name/meta: name=%q meta=%v", turns[0].Name, turns[0].Metadata)
 	}
-	if turns[1].Name != "cursor.turn #2" || turns[1].Metadata["cursor.turn_number"] != "2" {
+	if turns[1].Name != "grok-build.turn #2" || turns[1].Metadata["grok-build.turn_number"] != "2" {
 		t.Fatalf("unexpected turn 1 name/meta: name=%q meta=%v", turns[1].Name, turns[1].Metadata)
 	}
 	if len(turns[1].ToolCalls) != 1 || turns[1].ToolCalls[0].Name != "git/status" || !strings.Contains(turns[1].ToolCalls[0].Result, "clean") {
