@@ -322,6 +322,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				endTime:         ts,
 				timingEstimated: estimated,
 				model:           t.model,
+				toolDefs:        cloneToolDefinitions(toolDefinitions),
 			}
 			if responseID != "" {
 				stepByResp[responseID] = step
@@ -876,19 +877,9 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				}
 				t.lastLine = lineNo
 
-			case "tool_search_output":
-				for _, td := range extractToolDefinitions(item.Tools) {
-					exists := false
-					for _, known := range toolDefinitions {
-						if known.Name == td.Name {
-							exists = true
-							break
-						}
-					}
-					if !exists {
-						toolDefinitions = append(toolDefinitions, td)
-					}
-				}
+			case "additional_tools", "tool_search_output":
+				toolDefinitions = mergeToolDefinitions(toolDefinitions, extractToolDefinitions(item.Tools))
+				t.lastLine = lineNo
 			}
 		}
 	}
@@ -1021,6 +1012,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				TimingEstimated: st.timingEstimated,
 				Input:           boundedHistory(history, turnMsgs, maxHistoryChars),
 				Output:          outSlice,
+				ToolDefinitions: st.toolDefs,
 				Usage:           st.usage,
 				FinishReason:    finishReason,
 				Reasoning:       st.reasoning,
@@ -1116,6 +1108,7 @@ type modelStep struct {
 	timingEstimated bool
 	text            string
 	reasoning       string
+	toolDefs        []ir.ToolDefinition
 	toolCalls       []*ir.ToolCall
 	usage           ir.TokenUsage
 	hasUsage        bool
@@ -1422,29 +1415,110 @@ func extractEventToolOutput(ev eventMsgPayload) string {
 }
 
 func extractToolDefinitions(rawTools []json.RawMessage) []ir.ToolDefinition {
+	return extractToolDefinitionsWithPrefix(rawTools, "")
+}
+
+func extractToolDefinitionsWithPrefix(rawTools []json.RawMessage, prefix string) []ir.ToolDefinition {
 	var out []ir.ToolDefinition
 	for _, raw := range rawTools {
-		var ns struct {
+		var entry struct {
+			Type        string            `json:"type"`
+			Namespace   string            `json:"namespace"`
 			Name        string            `json:"name"`
 			Description string            `json:"description"`
 			Parameters  any               `json:"parameters"`
 			Tools       []json.RawMessage `json:"tools"`
+			Function    *struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Parameters  any    `json:"parameters"`
+			} `json:"function"`
 		}
-		if json.Unmarshal(raw, &ns) != nil {
+		if json.Unmarshal(raw, &entry) != nil {
 			continue
 		}
-		if len(ns.Tools) > 0 {
-			out = append(out, extractToolDefinitions(ns.Tools)...)
+
+		curPrefix := joinToolNamespace(prefix, entry.Namespace)
+
+		if entry.Type == "namespace" || len(entry.Tools) > 0 {
+			nextPrefix := joinToolNamespace(curPrefix, entry.Name)
+			out = mergeToolDefinitions(out, extractToolDefinitionsWithPrefix(entry.Tools, nextPrefix))
 			continue
 		}
-		if ns.Name != "" {
-			out = append(out, ir.ToolDefinition{
-				Name:        ns.Name,
-				Description: ns.Description,
-				Parameters:  ns.Parameters,
-			})
+
+		name := strings.TrimSpace(entry.Name)
+		desc := entry.Description
+		params := entry.Parameters
+		if entry.Function != nil {
+			if name == "" {
+				name = strings.TrimSpace(entry.Function.Name)
+			}
+			if desc == "" {
+				desc = entry.Function.Description
+			}
+			if params == nil {
+				params = entry.Function.Parameters
+			}
 		}
+		if name == "" {
+			continue
+		}
+
+		out = mergeToolDefinitions(out, []ir.ToolDefinition{{
+			Name:        joinToolNamespace(curPrefix, name),
+			Description: desc,
+			Parameters:  params,
+		}})
 	}
+	return out
+}
+
+func joinToolNamespace(prefix, name string) string {
+	prefix = strings.TrimSpace(prefix)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return prefix
+	}
+	if prefix == "" {
+		return name
+	}
+	if strings.HasPrefix(name, prefix+".") {
+		return name
+	}
+	return prefix + "." + name
+}
+
+func mergeToolDefinitions(existing, incoming []ir.ToolDefinition) []ir.ToolDefinition {
+	if len(incoming) == 0 {
+		return existing
+	}
+	indexByName := make(map[string]int, len(existing))
+	for i, td := range existing {
+		indexByName[td.Name] = i
+	}
+	for _, td := range incoming {
+		td.Name = strings.TrimSpace(td.Name)
+		if td.Name == "" {
+			continue
+		}
+		if idx, ok := indexByName[td.Name]; ok {
+			if existing[idx].Description == "" && td.Description != "" {
+				existing[idx].Description = td.Description
+			}
+			if existing[idx].Parameters == nil && td.Parameters != nil {
+				existing[idx].Parameters = td.Parameters
+			}
+			continue
+		}
+		indexByName[td.Name] = len(existing)
+		existing = append(existing, td)
+	}
+	return existing
+}
+
+func cloneToolDefinitions(defs []ir.ToolDefinition) []ir.ToolDefinition {
+	out := make([]ir.ToolDefinition, len(defs))
+	copy(out, defs)
 	return out
 }
 

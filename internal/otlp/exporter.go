@@ -314,8 +314,12 @@ func (e *Exporter) buildLLMSpan(
 	if turn.ReasoningEffort != "" {
 		attrs = append(attrs, kvStr("gen_ai.request.reasoning_effort", turn.ReasoningEffort))
 	}
-	if idx == 0 && len(turn.ToolDefinitions) > 0 {
-		if defsJSON, err := json.Marshal(turn.ToolDefinitions); err == nil && len(defsJSON) <= e.maxAttrBytes {
+	toolDefs := call.ToolDefinitions
+	if toolDefs == nil {
+		toolDefs = turn.ToolDefinitions
+	}
+	if len(toolDefs) > 0 {
+		if defsJSON, err := json.Marshal(toolDefs); err == nil && len(defsJSON) <= e.maxAttrBytes {
 			attrs = append(attrs, kvStr("gen_ai.tool.definitions", string(defsJSON)))
 		}
 	}

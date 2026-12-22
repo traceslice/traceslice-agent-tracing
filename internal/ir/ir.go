@@ -46,6 +46,7 @@ type LLMCall struct {
 	TimingEstimated bool // true when StartTime/EndTime had to be estimated from adjacent events
 	Input           []Message
 	Output          []Message
+	ToolDefinitions []ToolDefinition
 	Usage           TokenUsage
 	FinishReason    string
 	Reasoning       string

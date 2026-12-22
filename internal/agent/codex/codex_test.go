@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
+	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
 )
 
 func TestInstallCheckUninstallPreservesNotify(t *testing.T) {
@@ -426,5 +427,122 @@ func TestTokenCountBeforeTokenUsageRecordUpgradesInPlace(t *testing.T) {
 	llm := turns[0].LLMCalls[0]
 	if llm.ID != "resp_rev_1" || llm.Usage.CacheRead != 50 || llm.Model != "gpt-5.4" {
 		t.Fatalf("expected in-place upgrade from token_usage_record, got %+v", llm)
+	}
+}
+
+func TestAdditionalToolsAndToolSearchOutputNamespaceDedupAndTiming(t *testing.T) {
+	rollout := strings.Join([]string{
+		`{"timestamp":"2026-12-22T10:00:00Z","type":"session_meta","payload":{"id":"sess-tools","cli_version":"0.178.0-alpha.5","model_provider":"openai"}}`,
+		`{"timestamp":"2026-12-22T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"2026-12-22T10:00:01.1Z","type":"turn_context","payload":{"model":"gpt-5.4"}}`,
+		`{"timestamp":"2026-12-22T10:00:01.2Z","type":"response_item","payload":{"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"exec"},{"type":"function","name":"exec","description":"Run shell command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}},{"type":"function","function":{"name":"read_file","description":"Read a file"}}]},{"type":"namespace","name":"empty_ns","tools":[]},{"type":"custom","name":"apply_patch","description":"Apply a patch"}]}}`,
+		`{"timestamp":"2026-12-22T10:00:01.3Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","content":[{"type":"text","text":"search and create issue"}]}}}`,
+		// Step 1: only initial additional_tools are known
+		`{"timestamp":"2026-12-22T10:00:02Z","type":"response_item","payload":{"type":"function_call","response_id":"resp_1","name":"tool_search","call_id":"c1","arguments":"{\"query\":\"github\"}"}}`,
+		`{"timestamp":"2026-12-22T10:00:02.1Z","type":"token_usage_record","payload":{"response_id":"resp_1","model":"gpt-5.4","usage":{"input_tokens":500,"output_tokens":30,"total_tokens":530}}}`,
+		// Dynamic tools loaded via tool_search_output (nested namespace + duplicate)
+		`{"timestamp":"2026-12-22T10:00:02.5Z","type":"response_item","payload":{"type":"tool_search_output","tools":[{"type":"namespace","name":"mcp","tools":[{"type":"namespace","name":"github","tools":[{"type":"function","name":"create_issue","description":"Create issue"}]}]},{"type":"namespace","name":"functions","tools":[{"type":"function","name":"exec","description":"Duplicate exec"}]}]}}`,
+		// Step 2: initial tools + mcp.github.create_issue
+		`{"timestamp":"2026-12-22T10:00:03Z","type":"response_item","payload":{"type":"function_call","response_id":"resp_2","name":"mcp.github.create_issue","call_id":"c2","arguments":"{\"title\":\"bug\"}"}}`,
+		`{"timestamp":"2026-12-22T10:00:03.1Z","type":"token_usage_record","payload":{"response_id":"resp_2","model":"gpt-5.4","usage":{"input_tokens":600,"output_tokens":40,"total_tokens":640}}}`,
+		`{"timestamp":"2026-12-22T10:00:03.5Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"ok"}}`,
+		// Another additional_tools mid-turn adding one new tool and repeating an existing one
+		`{"timestamp":"2026-12-22T10:00:03.6Z","type":"response_item","payload":{"type":"additional_tools","tools":[{"type":"function","namespace":"functions","name":"write_file","description":"Write file"},{"type":"custom","name":"apply_patch"}]}}`,
+		// Step 3: all 5 tools known
+		`{"timestamp":"2026-12-22T10:00:04Z","type":"response_item","payload":{"type":"message","response_id":"resp_3","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}`,
+		`{"timestamp":"2026-12-22T10:00:04.1Z","type":"token_usage_record","payload":{"response_id":"resp_3","model":"gpt-5.4","usage":{"input_tokens":700,"output_tokens":20,"total_tokens":720}}}`,
+		`{"timestamp":"2026-12-22T10:00:04.5Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}`,
+		// Turn 2: inherits all 5 session tools without a new additional_tools event
+		`{"timestamp":"2026-12-22T10:01:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"timestamp":"2026-12-22T10:01:00.2Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"UserMessage","content":[{"type":"text","text":"thanks"}]}}}`,
+		`{"timestamp":"2026-12-22T10:01:01Z","type":"response_item","payload":{"type":"message","response_id":"resp_4","role":"assistant","content":[{"type":"output_text","text":"You're welcome!"}]}}`,
+		`{"timestamp":"2026-12-22T10:01:01.1Z","type":"token_usage_record","payload":{"response_id":"resp_4","model":"gpt-5.4","usage":{"input_tokens":750,"output_tokens":15,"total_tokens":765}}}`,
+		`{"timestamp":"2026-12-22T10:01:01.5Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "rollout-tools.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(turns))
+	}
+
+	gotNames := func(defs []ir.ToolDefinition) []string {
+		names := make([]string, len(defs))
+		for i, d := range defs {
+			names[i] = d.Name
+		}
+		return names
+	}
+	assertNames := func(label string, defs []ir.ToolDefinition, want ...string) {
+		t.Helper()
+		got := gotNames(defs)
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %v, want %v", label, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s[%d]: got %q, want %q (full=%v)", label, i, got[i], want[i], got)
+			}
+		}
+	}
+
+	turn1 := turns[0]
+	if len(turn1.LLMCalls) != 3 {
+		t.Fatalf("expected 3 LLM calls in turn 1, got %d", len(turn1.LLMCalls))
+	}
+	assertNames("turn1.llm[0]", turn1.LLMCalls[0].ToolDefinitions, "functions.exec", "functions.read_file", "apply_patch")
+	if turn1.LLMCalls[0].ToolDefinitions[0].Description != "Run shell command" || turn1.LLMCalls[0].ToolDefinitions[0].Parameters == nil {
+		t.Fatalf("expected deduped functions.exec to retain description/parameters, got %+v", turn1.LLMCalls[0].ToolDefinitions[0])
+	}
+	assertNames("turn1.llm[1]", turn1.LLMCalls[1].ToolDefinitions, "functions.exec", "functions.read_file", "apply_patch", "mcp.github.create_issue")
+	assertNames("turn1.llm[2]", turn1.LLMCalls[2].ToolDefinitions, "functions.exec", "functions.read_file", "apply_patch", "mcp.github.create_issue", "functions.write_file")
+	assertNames("turn1.ToolDefinitions", turn1.ToolDefinitions, "functions.exec", "functions.read_file", "apply_patch", "mcp.github.create_issue", "functions.write_file")
+
+	turn2 := turns[1]
+	if len(turn2.LLMCalls) != 1 {
+		t.Fatalf("expected 1 LLM call in turn 2, got %d", len(turn2.LLMCalls))
+	}
+	assertNames("turn2.llm[0]", turn2.LLMCalls[0].ToolDefinitions, "functions.exec", "functions.read_file", "apply_patch", "mcp.github.create_issue", "functions.write_file")
+}
+
+func TestDynamicToolsLoadedAfterFirstLLMCallDoNotLeakBackward(t *testing.T) {
+	rollout := strings.Join([]string{
+		`{"timestamp":"2026-12-22T10:00:00Z","type":"session_meta","payload":{"id":"sess-late","cli_version":"0.178.0-alpha.5","model_provider":"openai"}}`,
+		`{"timestamp":"2026-12-22T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"2026-12-22T10:00:01.2Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","content":[{"type":"text","text":"load tool"}]}}}`,
+		// Step 1 starts BEFORE any tool definitions are seen; tool_search_output arrives before token_count closes step 1.
+		`{"timestamp":"2026-12-22T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"tool_search","call_id":"c1","arguments":"{\"query\":\"exec\"}"}}`,
+		`{"timestamp":"2026-12-22T10:00:02.2Z","type":"response_item","payload":{"type":"tool_search_output","tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"exec","description":"Run command"}]}]}}`,
+		`{"timestamp":"2026-12-22T10:00:02.3Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}}`,
+		// Step 2 should see functions.exec
+		`{"timestamp":"2026-12-22T10:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ready."}]}}`,
+		`{"timestamp":"2026-12-22T10:00:03.2Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":150,"output_tokens":10,"total_tokens":160}}}}`,
+		`{"timestamp":"2026-12-22T10:00:03.5Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "rollout-late.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 || len(turns[0].LLMCalls) != 2 {
+		t.Fatalf("expected 1 turn with 2 LLM calls, got %+v", turns)
+	}
+	if turns[0].LLMCalls[0].ToolDefinitions == nil || len(turns[0].LLMCalls[0].ToolDefinitions) != 0 {
+		t.Fatalf("expected llm[0] to have non-nil empty ToolDefinitions, got %#v", turns[0].LLMCalls[0].ToolDefinitions)
+	}
+	if len(turns[0].LLMCalls[1].ToolDefinitions) != 1 || turns[0].LLMCalls[1].ToolDefinitions[0].Name != "functions.exec" {
+		t.Fatalf("expected llm[1] to have [functions.exec], got %+v", turns[0].LLMCalls[1].ToolDefinitions)
 	}
 }
