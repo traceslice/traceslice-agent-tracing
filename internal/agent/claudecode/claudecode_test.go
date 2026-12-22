@@ -172,3 +172,45 @@ func TestParseTranscriptMultiTurnNumbering(t *testing.T) {
 		t.Fatalf("unexpected turn 1: %+v", turns[1])
 	}
 }
+
+func TestParseTranscriptExtractsAPIRequestShapeToolsAndSystemPrompt(t *testing.T) {
+	transcript := strings.Join([]string{
+		`{"type":"api-request-shape","sessionId":"sess-cc-shape","shapeHash":"hash-1","shape":{"system":[{"type":"text","text":"You are Claude Code."},{"type":"text","text":"Follow repo conventions."}],"tools":[{"name":"Bash","description":"Run shell commands","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}},{"name":"Read","description":"Read a file","input_schema":{"type":"object"}}]}}`,
+		`{"type":"api-request","sessionId":"sess-cc-shape","id":"req-ref-1","querySource":"repl_main_thread","shapeHash":"hash-1"}`,
+		`{"type":"user","uuid":"u-1","sessionId":"sess-cc-shape","timestamp":"2026-12-21T10:00:00Z","message":{"role":"user","content":"inspect repo"}}`,
+		`{"type":"assistant","uuid":"a-1","sessionId":"sess-cc-shape","timestamp":"2026-12-21T10:00:01Z","requestRef":"req-ref-1","message":{"id":"msg_1","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use"}}`,
+		`{"type":"user","uuid":"u-2","sessionId":"sess-cc-shape","timestamp":"2026-12-21T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}`,
+		`{"type":"api-request-shape","sessionId":"sess-cc-shape","shapeHash":"hash-2","shape":{"system":"You are Claude Code.","tools":[{"name":"Bash","description":"Run shell commands","input_schema":{"type":"object"}},{"name":"Read","description":"Read a file","input_schema":{"type":"object"}},{"name":"Edit","description":"Edit a file","input_schema":{"type":"object"}}]}}`,
+		`{"type":"api-request","sessionId":"sess-cc-shape","id":"req-ref-2","querySource":"repl_main_thread","shapeHash":"hash-2"}`,
+		`{"type":"assistant","uuid":"a-2","sessionId":"sess-cc-shape","timestamp":"2026-12-21T10:00:03Z","requestRef":"req-ref-2","message":{"id":"msg_2","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "session-shape.jsonl")
+	if err := os.WriteFile(p, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(turns))
+	}
+	turn := turns[0]
+	if turn.SystemPrompt != "You are Claude Code.\nFollow repo conventions." {
+		t.Fatalf("unexpected system prompt: %q", turn.SystemPrompt)
+	}
+	if len(turn.LLMCalls) != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", len(turn.LLMCalls))
+	}
+	if len(turn.LLMCalls[0].ToolDefinitions) != 2 || turn.LLMCalls[0].ToolDefinitions[0].Name != "Bash" || turn.LLMCalls[0].ToolDefinitions[0].Parameters == nil {
+		t.Fatalf("unexpected llm[0] tool defs: %+v", turn.LLMCalls[0].ToolDefinitions)
+	}
+	if len(turn.LLMCalls[1].ToolDefinitions) != 3 || turn.LLMCalls[1].ToolDefinitions[2].Name != "Edit" {
+		t.Fatalf("unexpected llm[1] tool defs: %+v", turn.LLMCalls[1].ToolDefinitions)
+	}
+	if len(turn.ToolDefinitions) != 3 {
+		t.Fatalf("expected 3 merged turn tool defs, got %d", len(turn.ToolDefinitions))
+	}
+}

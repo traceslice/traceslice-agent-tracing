@@ -184,16 +184,19 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 	defer f.Close()
 
 	var (
-		turns           []ir.Turn
-		cur             *ir.Turn
-		turnIdx         int
-		llmByMsgID      = map[string]int{}             // message.id -> index in cur.LLMCalls
-		toolByCallID    = map[string]int{}             // tool_use.id -> index in cur.ToolCalls
-		msgToolSeen     = map[string]map[string]bool{} // message.id -> set of tool_use.id
-		history         []ir.Message
-		lastBoundaryTS  time.Time
-		lineNo          int
-		warnings        int
+		turns               []ir.Turn
+		cur                 *ir.Turn
+		turnIdx             int
+		llmByMsgID          = map[string]int{}             // message.id -> index in cur.LLMCalls
+		toolByCallID        = map[string]int{}             // tool_use.id -> index in cur.ToolCalls
+		msgToolSeen         = map[string]map[string]bool{} // message.id -> set of tool_use.id
+		shapesByHash        = map[string]claudeRequestShape{}
+		reqShapeByID        = map[string]string{} // api-request.id -> shapeHash
+		latestMainShapeHash string
+		history             []ir.Message
+		lastBoundaryTS      time.Time
+		lineNo              int
+		warnings            int
 	)
 
 	warn := func(msg string, args ...any) {
@@ -238,6 +241,22 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		ts := parseTimestamp(rec.Timestamp)
 
 		switch rec.Type {
+		case "api-request-shape":
+			if rec.ShapeHash != "" && rec.Shape != nil {
+				shapesByHash[rec.ShapeHash] = claudeRequestShape{
+					system: flattenRawContent(rec.Shape.System),
+					tools:  extractToolDefinitions(rec.Shape.Tools),
+				}
+			}
+
+		case "api-request":
+			if rec.ID != "" && rec.ShapeHash != "" {
+				reqShapeByID[rec.ID] = rec.ShapeHash
+			}
+			if rec.ShapeHash != "" && (rec.QuerySource == "" || rec.QuerySource == "repl_main_thread") {
+				latestMainShapeHash = rec.ShapeHash
+			}
+
 		case "system":
 			if cur != nil && rec.Subtype == "turn_duration" {
 				if !ts.IsZero() && ts.After(cur.EndTime) {
@@ -378,6 +397,17 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			}
 
 			call := &cur.LLMCalls[callIdx]
+			if shape, ok := resolveRequestShape(rec.RequestRef, reqShapeByID, shapesByHash, latestMainShapeHash); ok {
+				if cur.SystemPrompt == "" && shape.system != "" {
+					cur.SystemPrompt = shape.system
+				}
+				if len(call.ToolDefinitions) == 0 && len(shape.tools) > 0 {
+					call.ToolDefinitions = cloneToolDefinitions(shape.tools)
+				}
+				if len(shape.tools) > 0 {
+					cur.ToolDefinitions = mergeToolDefinitions(cur.ToolDefinitions, shape.tools)
+				}
+			}
 			if rec.Message.Model != "" {
 				call.Model = rec.Message.Model
 				call.Provider = inferProvider(rec.Message.Model)
@@ -488,24 +518,39 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 // --- JSONL schema types ---
 
 type claudeRecord struct {
-	Type              string         `json:"type"`
-	Subtype           string         `json:"subtype"`
-	UUID              string         `json:"uuid"`
-	SessionID         string         `json:"sessionId"`
-	SessionIDSnake    string         `json:"session_id"`
-	Timestamp         string         `json:"timestamp"`
-	CWD               string         `json:"cwd"`
-	GitBranch         string         `json:"gitBranch"`
-	Version           string         `json:"version"`
-	RequestID         string         `json:"requestId"`
-	Effort            string         `json:"effort"`
-	PerTurnEffort     string         `json:"perTurnEffort"`
-	AttributionSkill  string         `json:"attributionSkill"`
-	DurationMs        int64          `json:"durationMs"`
-	IsMeta            bool           `json:"isMeta"`
-	IsSidechain       bool           `json:"isSidechain"`
-	IsApiErrorMessage bool           `json:"isApiErrorMessage"`
-	Message           *claudeMessage `json:"message"`
+	Type              string               `json:"type"`
+	Subtype           string               `json:"subtype"`
+	ID                string               `json:"id"`
+	UUID              string               `json:"uuid"`
+	SessionID         string               `json:"sessionId"`
+	SessionIDSnake    string               `json:"session_id"`
+	Timestamp         string               `json:"timestamp"`
+	CWD               string               `json:"cwd"`
+	GitBranch         string               `json:"gitBranch"`
+	Version           string               `json:"version"`
+	RequestID         string               `json:"requestId"`
+	RequestRef        string               `json:"requestRef"`
+	ShapeHash         string               `json:"shapeHash"`
+	QuerySource       string               `json:"querySource"`
+	Shape             *claudeRawShape      `json:"shape"`
+	Effort            string               `json:"effort"`
+	PerTurnEffort     string               `json:"perTurnEffort"`
+	AttributionSkill  string               `json:"attributionSkill"`
+	DurationMs        int64                `json:"durationMs"`
+	IsMeta            bool                 `json:"isMeta"`
+	IsSidechain       bool                 `json:"isSidechain"`
+	IsApiErrorMessage bool                 `json:"isApiErrorMessage"`
+	Message           *claudeMessage       `json:"message"`
+}
+
+type claudeRawShape struct {
+	System json.RawMessage   `json:"system"`
+	Tools  []json.RawMessage `json:"tools"`
+}
+
+type claudeRequestShape struct {
+	system string
+	tools  []ir.ToolDefinition
 }
 
 type claudeMessage struct {
@@ -661,6 +706,115 @@ func extractSkillName(argsJSON string) string {
 		}
 	}
 	return ""
+}
+
+func resolveRequestShape(
+	requestRef string,
+	reqShapeByID map[string]string,
+	shapesByHash map[string]claudeRequestShape,
+	latestMainShapeHash string,
+) (claudeRequestShape, bool) {
+	if requestRef != "" {
+		if hash, ok := reqShapeByID[requestRef]; ok {
+			if shape, ok := shapesByHash[hash]; ok {
+				return shape, true
+			}
+		}
+		return claudeRequestShape{}, false
+	}
+	if latestMainShapeHash != "" {
+		if shape, ok := shapesByHash[latestMainShapeHash]; ok {
+			return shape, true
+		}
+	}
+	return claudeRequestShape{}, false
+}
+
+func extractToolDefinitions(rawTools []json.RawMessage) []ir.ToolDefinition {
+	var out []ir.ToolDefinition
+	for _, raw := range rawTools {
+		var entry struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema any    `json:"input_schema"`
+			Parameters  any    `json:"parameters"`
+			Function    *struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				InputSchema any    `json:"input_schema"`
+				Parameters  any    `json:"parameters"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &entry) != nil {
+			continue
+		}
+		name := strings.TrimSpace(entry.Name)
+		desc := entry.Description
+		params := entry.Parameters
+		if params == nil {
+			params = entry.InputSchema
+		}
+		if entry.Function != nil {
+			if name == "" {
+				name = strings.TrimSpace(entry.Function.Name)
+			}
+			if desc == "" {
+				desc = entry.Function.Description
+			}
+			if params == nil {
+				params = entry.Function.Parameters
+			}
+			if params == nil {
+				params = entry.Function.InputSchema
+			}
+		}
+		if name == "" {
+			continue
+		}
+		out = mergeToolDefinitions(out, []ir.ToolDefinition{{
+			Name:        name,
+			Description: desc,
+			Parameters:  params,
+		}})
+	}
+	return out
+}
+
+func mergeToolDefinitions(existing, incoming []ir.ToolDefinition) []ir.ToolDefinition {
+	if len(incoming) == 0 {
+		return existing
+	}
+	indexByName := make(map[string]int, len(existing))
+	for i, td := range existing {
+		indexByName[td.Name] = i
+	}
+	for _, td := range incoming {
+		td.Name = strings.TrimSpace(td.Name)
+		if td.Name == "" {
+			continue
+		}
+		if idx, ok := indexByName[td.Name]; ok {
+			if existing[idx].Description == "" && td.Description != "" {
+				existing[idx].Description = td.Description
+			}
+			if existing[idx].Parameters == nil && td.Parameters != nil {
+				existing[idx].Parameters = td.Parameters
+			}
+			continue
+		}
+		indexByName[td.Name] = len(existing)
+		existing = append(existing, td)
+	}
+	return existing
+}
+
+func cloneToolDefinitions(defs []ir.ToolDefinition) []ir.ToolDefinition {
+	if len(defs) == 0 {
+		return nil
+	}
+	out := make([]ir.ToolDefinition, len(defs))
+	copy(out, defs)
+	return out
 }
 
 func normalizeStopReason(r string) string {

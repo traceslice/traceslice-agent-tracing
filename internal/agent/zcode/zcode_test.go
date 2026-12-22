@@ -112,3 +112,45 @@ func TestParseModelIORollout(t *testing.T) {
 		t.Fatalf("expected tool duration 1500ms, got %dms", d)
 	}
 }
+
+func TestParseModelIOExtractsToolDefinitionsAndBodySystemFallback(t *testing.T) {
+	rollout := strings.Join([]string{
+		`{"type":"model_io","sessionId":"sess_tools","turnId":"turn_1","requestId":"req_1","querySource":"main_turn","startedAt":"2026-12-21T10:00:00Z","completedAt":"2026-12-21T10:00:01Z","model":{"modelId":"GLM-5.3","providerId":"zhipu"},"request":{"toolNames":["Bash","Read","ExtraTool"],"body":{"system":[{"type":"text","text":"You are ZCode."}],"tools":[{"name":"Bash","description":"Run shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}},{"name":"Read","description":"Read file","input_schema":{"type":"object"}}]},"messages":[{"role":"user","content":"hello"}]},"response":{"responseId":"resp_1","finishReason":"stop","text":"hi"}}`,
+		`{"type":"model_io","sessionId":"sess_tools","turnId":"turn_2","requestId":"req_2","querySource":"main_turn","startedAt":"2026-12-21T10:01:00Z","completedAt":"2026-12-21T10:01:01Z","model":{"modelId":"GLM-5.3","providerId":"zhipu"},"request":{"toolNames":["Bash","Write"],"messages":[{"role":"user","content":"second"}]},"response":{"responseId":"resp_2","finishReason":"stop","text":"done"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "model-io-tools.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(turns))
+	}
+
+	t0 := turns[0]
+	if t0.SystemPrompt != "You are ZCode." {
+		t.Fatalf("expected body.system fallback, got %q", t0.SystemPrompt)
+	}
+	if len(t0.LLMCalls) != 1 || len(t0.LLMCalls[0].ToolDefinitions) != 3 {
+		t.Fatalf("expected 3 tool defs (2 body + 1 extra toolName), got %+v", t0.LLMCalls[0].ToolDefinitions)
+	}
+	if t0.LLMCalls[0].ToolDefinitions[0].Name != "Bash" || t0.LLMCalls[0].ToolDefinitions[0].Description != "Run shell command" || t0.LLMCalls[0].ToolDefinitions[0].Parameters == nil {
+		t.Fatalf("unexpected Bash tool def: %+v", t0.LLMCalls[0].ToolDefinitions[0])
+	}
+	if t0.LLMCalls[0].ToolDefinitions[2].Name != "ExtraTool" {
+		t.Fatalf("expected ExtraTool from toolNames, got %+v", t0.LLMCalls[0].ToolDefinitions[2])
+	}
+	if len(t0.ToolDefinitions) != 3 {
+		t.Fatalf("expected 3 turn tool defs, got %d", len(t0.ToolDefinitions))
+	}
+
+	t1 := turns[1]
+	if len(t1.LLMCalls) != 1 || len(t1.LLMCalls[0].ToolDefinitions) != 2 || t1.LLMCalls[0].ToolDefinitions[1].Name != "Write" {
+		t.Fatalf("expected fallback to toolNames when body.tools absent, got %+v", t1.LLMCalls[0].ToolDefinitions)
+	}
+}

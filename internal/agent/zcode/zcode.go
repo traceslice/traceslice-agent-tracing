@@ -441,8 +441,9 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 		}
 		turn.LastSourceLine = lineNo
 
-		// Extract system prompt, user input, normalized input messages, and tool results from request.messages.
+		// Extract system prompt, user input, normalized input messages, tool definitions, and tool results from request.
 		var inputMsgs []ir.Message
+		var callToolDefs []ir.ToolDefinition
 		if rec.Request != nil {
 			var sysParts []string
 			for _, m := range rec.Request.Messages {
@@ -481,8 +482,17 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 					})
 				}
 			}
-			if turn.SystemPrompt == "" && len(sysParts) > 0 {
-				turn.SystemPrompt = strings.Join(sysParts, "\n\n")
+			bodySystem, bodyTools := parseRequestBody(rec.Request.Body)
+			if turn.SystemPrompt == "" {
+				if len(sysParts) > 0 {
+					turn.SystemPrompt = strings.Join(sysParts, "\n\n")
+				} else if bodySystem != "" {
+					turn.SystemPrompt = bodySystem
+				}
+			}
+			callToolDefs = mergeToolDefinitions(bodyTools, toolDefsFromNames(rec.Request.ToolNames))
+			if len(callToolDefs) > 0 {
+				turn.ToolDefinitions = mergeToolDefinitions(turn.ToolDefinitions, callToolDefs)
 			}
 			if turn.UserInput == "" {
 				// Pick the last user message in the turn's first model_io request.
@@ -515,12 +525,13 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 		}
 
 		call := ir.LLMCall{
-			ID:        callID,
-			Provider:  inferProvider(modelID, providerID),
-			Model:     modelID,
-			StartTime: startTS,
-			EndTime:   endTS,
-			Input:     inputMsgs,
+			ID:              callID,
+			Provider:        inferProvider(modelID, providerID),
+			Model:           modelID,
+			StartTime:       startTS,
+			EndTime:         endTS,
+			Input:           inputMsgs,
+			ToolDefinitions: callToolDefs,
 		}
 		if rec.Response != nil {
 			call.ResponseModel = rec.Response.ModelID
@@ -613,6 +624,7 @@ type zcodeModelInfo struct {
 type zcodeModelRequest struct {
 	Messages  []zcodeReqMessage `json:"messages"`
 	ToolNames []string          `json:"toolNames"`
+	Body      json.RawMessage   `json:"body"`
 }
 
 type zcodeReqMessage struct {
@@ -733,6 +745,109 @@ func flattenMessageContent(raw json.RawMessage) string {
 		}
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+func parseRequestBody(raw json.RawMessage) (string, []ir.ToolDefinition) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	var body struct {
+		System json.RawMessage   `json:"system"`
+		Tools  []json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return "", nil
+	}
+	return flattenMessageContent(body.System), extractToolDefinitions(body.Tools)
+}
+
+func extractToolDefinitions(rawTools []json.RawMessage) []ir.ToolDefinition {
+	var out []ir.ToolDefinition
+	for _, raw := range rawTools {
+		var entry struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema any    `json:"input_schema"`
+			Parameters  any    `json:"parameters"`
+			Function    *struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				InputSchema any    `json:"input_schema"`
+				Parameters  any    `json:"parameters"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &entry) != nil {
+			continue
+		}
+		name := strings.TrimSpace(entry.Name)
+		desc := entry.Description
+		params := entry.Parameters
+		if params == nil {
+			params = entry.InputSchema
+		}
+		if entry.Function != nil {
+			if name == "" {
+				name = strings.TrimSpace(entry.Function.Name)
+			}
+			if desc == "" {
+				desc = entry.Function.Description
+			}
+			if params == nil {
+				params = entry.Function.Parameters
+			}
+			if params == nil {
+				params = entry.Function.InputSchema
+			}
+		}
+		if name == "" {
+			continue
+		}
+		out = mergeToolDefinitions(out, []ir.ToolDefinition{{
+			Name:        name,
+			Description: desc,
+			Parameters:  params,
+		}})
+	}
+	return out
+}
+
+func toolDefsFromNames(names []string) []ir.ToolDefinition {
+	var out []ir.ToolDefinition
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n != "" {
+			out = append(out, ir.ToolDefinition{Name: n})
+		}
+	}
+	return out
+}
+
+func mergeToolDefinitions(existing, incoming []ir.ToolDefinition) []ir.ToolDefinition {
+	if len(incoming) == 0 {
+		return existing
+	}
+	indexByName := make(map[string]int, len(existing))
+	for i, td := range existing {
+		indexByName[td.Name] = i
+	}
+	for _, td := range incoming {
+		td.Name = strings.TrimSpace(td.Name)
+		if td.Name == "" {
+			continue
+		}
+		if idx, ok := indexByName[td.Name]; ok {
+			if existing[idx].Description == "" && td.Description != "" {
+				existing[idx].Description = td.Description
+			}
+			if existing[idx].Parameters == nil && td.Parameters != nil {
+				existing[idx].Parameters = td.Parameters
+			}
+			continue
+		}
+		indexByName[td.Name] = len(existing)
+		existing = append(existing, td)
+	}
+	return existing
 }
 
 func flattenRawJSON(raw json.RawMessage) string {
