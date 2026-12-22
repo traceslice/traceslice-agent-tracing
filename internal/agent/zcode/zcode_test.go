@@ -1,9 +1,11 @@
 package zcode
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -62,6 +64,106 @@ func TestInstallCheckUninstallRealZCodeConfigSchema(t *testing.T) {
 	}
 	if chk := ad.Check(opts); chk.Installed {
 		t.Fatalf("expected Installed=false after Uninstall")
+	}
+}
+
+func TestInstallUninstallPreservesThirdPartyHooksAndUnknownFields(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".zcode", "cli")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	orig := `{
+  "plugins": {"enabled": true},
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "PreToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {"type": "process", "command": "/opt/guard", "args": ["--strict"], "timeoutMs": 5000}
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "matcher": ".*",
+          "description": "third-party stop hook",
+          "hooks": [
+            {
+              "type": "process",
+              "command": "/opt/third-party-stop",
+              "args": ["--notify"],
+              "timeoutMs": 10000,
+              "cwd": "/tmp",
+              "env": {"MODE": "prod"},
+              "x_custom": true
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := NewWithHome(home)
+	opts1 := agent.InstallOptions{BinaryPath: "/usr/local/bin/traceslice-agent-tracing", Scope: "global"}
+	opts2 := agent.InstallOptions{BinaryPath: "/opt/bin/traceslice-agent-tracing", Scope: "global"}
+
+	if _, err := ad.Install(opts1); err != nil {
+		t.Fatalf("Install #1: %v", err)
+	}
+	if _, err := ad.Install(opts2); err != nil {
+		t.Fatalf("Install #2: %v", err)
+	}
+	if chk := ad.Check(opts2); !chk.Installed {
+		t.Fatalf("expected Installed=true, got %+v", chk)
+	}
+
+	afterInstallRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterInstall map[string]any
+	decInstall := json.NewDecoder(bytes.NewReader(afterInstallRaw))
+	decInstall.UseNumber()
+	if err := decInstall.Decode(&afterInstall); err != nil {
+		t.Fatal(err)
+	}
+	stopGroups := afterInstall["hooks"].(map[string]any)["events"].(map[string]any)["Stop"].([]any)
+	if len(stopGroups) != 2 {
+		t.Fatalf("expected 2 Stop groups after repeated Install, got %d: %s", len(stopGroups), string(afterInstallRaw))
+	}
+
+	if err := ad.Uninstall(opts2); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if chk := ad.Check(opts2); chk.Installed {
+		t.Fatalf("expected Installed=false after Uninstall")
+	}
+
+	afterUninstallRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want map[string]any
+	decGot := json.NewDecoder(bytes.NewReader(afterUninstallRaw))
+	decGot.UseNumber()
+	if err := decGot.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	decWant := json.NewDecoder(bytes.NewReader([]byte(orig)))
+	decWant.UseNumber()
+	if err := decWant.Decode(&want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("config.json after Uninstall mismatch:\ngot:  %s\nwant: %s", string(afterUninstallRaw), orig)
 	}
 }
 

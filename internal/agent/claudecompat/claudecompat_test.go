@@ -1,8 +1,11 @@
 package claudecompat_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -61,6 +64,91 @@ func TestDomesticClaudeCompatAdapters(t *testing.T) {
 			}
 			if chk := ad.Check(opts); chk.Installed {
 				t.Fatalf("expected Installed=false after Uninstall")
+			}
+		})
+	}
+}
+
+func TestClaudeCompatPreservesThirdPartyHooksAndUnknownFields(t *testing.T) {
+	cases := []struct {
+		name    string
+		dirName string
+		factory func(home string) agent.TranscriptAdapter
+	}{
+		{"workbuddy", ".workbuddy", func(home string) agent.TranscriptAdapter { return workbuddy.NewWithHome(home) }},
+		{"qoder-cn", ".qoder-cn", func(home string) agent.TranscriptAdapter { return qodercn.NewWithHome(home) }},
+	}
+
+	orig := `{
+  "theme": "light",
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": ".*",
+        "x_group_meta": {"priority": 1},
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/custom-stop.sh",
+            "timeout": 25,
+            "async": true,
+            "statusMessage": "Running custom stop"
+          }
+        ]
+      }
+    ]
+  }
+}`
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfgPath := filepath.Join(home, tc.dirName, "settings.json")
+			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ad := tc.factory(home)
+			opts1 := agent.InstallOptions{BinaryPath: "/usr/local/bin/traceslice-agent-tracing", Scope: "global"}
+			opts2 := agent.InstallOptions{BinaryPath: "/opt/bin/traceslice-agent-tracing", Scope: "global"}
+
+			if _, err := ad.Install(opts1); err != nil {
+				t.Fatalf("Install #1: %v", err)
+			}
+			if _, err := ad.Install(opts2); err != nil {
+				t.Fatalf("Install #2: %v", err)
+			}
+			if chk := ad.Check(opts2); !chk.Installed {
+				t.Fatalf("expected Installed=true, got %+v", chk)
+			}
+
+			if err := ad.Uninstall(opts2); err != nil {
+				t.Fatalf("Uninstall: %v", err)
+			}
+			if chk := ad.Check(opts2); chk.Installed {
+				t.Fatalf("expected Installed=false after Uninstall")
+			}
+
+			afterRaw, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want map[string]any
+			decGot := json.NewDecoder(bytes.NewReader(afterRaw))
+			decGot.UseNumber()
+			if err := decGot.Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			decWant := json.NewDecoder(bytes.NewReader([]byte(orig)))
+			decWant.UseNumber()
+			if err := decWant.Decode(&want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s settings.json after Uninstall mismatch:\ngot:  %s\nwant: %s", tc.name, string(afterRaw), orig)
 			}
 		})
 	}

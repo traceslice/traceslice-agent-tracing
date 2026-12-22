@@ -1,6 +1,7 @@
 package claudecompat
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,22 +90,61 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	}
 
 	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), a.hookSubcommand())
-	groups := decodeHookGroups(hooksMap["Stop"])
+	groups, _ := hooksMap["Stop"].([]any)
 	updated := false
-	for i := range groups {
-		for j := range groups[i].Hooks {
-			if strings.Contains(groups[i].Hooks[j].Command, a.hookSubcommand()) {
-				groups[i].Hooks[j].Command = cmd
-				updated = true
+	newGroups := make([]any, 0, len(groups)+1)
+	for _, rawGroup := range groups {
+		groupMap, ok := rawGroup.(map[string]any)
+		if !ok {
+			newGroups = append(newGroups, rawGroup)
+			continue
+		}
+		hooksSlice, ok := groupMap["hooks"].([]any)
+		if !ok {
+			newGroups = append(newGroups, groupMap)
+			continue
+		}
+		newHooks := make([]any, 0, len(hooksSlice))
+		matchedInGroup := false
+		for _, rawHook := range hooksSlice {
+			hookMap, ok := rawHook.(map[string]any)
+			if !ok {
+				newHooks = append(newHooks, rawHook)
+				continue
 			}
+			existingCmd, _ := hookMap["command"].(string)
+			if strings.Contains(existingCmd, a.hookSubcommand()) {
+				matchedInGroup = true
+				if !updated {
+					hookMap["type"] = "command"
+					hookMap["command"] = cmd
+					newHooks = append(newHooks, hookMap)
+					updated = true
+				}
+				continue
+			}
+			newHooks = append(newHooks, hookMap)
+		}
+		if matchedInGroup {
+			if len(newHooks) > 0 {
+				groupMap["hooks"] = newHooks
+				newGroups = append(newGroups, groupMap)
+			}
+		} else {
+			newGroups = append(newGroups, groupMap)
 		}
 	}
 	if !updated {
-		groups = append(groups, hookGroup{
-			Hooks: []hookCommand{{Type: "command", Command: cmd}},
+		newGroups = append(newGroups, map[string]any{
+			"hooks": []any{
+				map[string]any{
+					"type":    "command",
+					"command": cmd,
+				},
+			},
 		})
 	}
-	hooksMap["Stop"] = groups
+	hooksMap["Stop"] = newGroups
 	root["hooks"] = hooksMap
 
 	if err := writeJSONMap(path, root); err != nil {
@@ -133,19 +173,54 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 	if hooksMap == nil {
 		return nil
 	}
-	groups := decodeHookGroups(hooksMap["Stop"])
-	var kept []hookGroup
-	for _, g := range groups {
-		var hkept []hookCommand
-		for _, h := range g.Hooks {
-			if !strings.Contains(h.Command, a.hookSubcommand()) {
-				hkept = append(hkept, h)
+	rawStop, exists := hooksMap["Stop"]
+	if !exists {
+		return nil
+	}
+	groups, ok := rawStop.([]any)
+	if !ok {
+		return nil
+	}
+	kept := make([]any, 0, len(groups))
+	removedAny := false
+	for _, rawGroup := range groups {
+		groupMap, ok := rawGroup.(map[string]any)
+		if !ok {
+			kept = append(kept, rawGroup)
+			continue
+		}
+		hooksSlice, ok := groupMap["hooks"].([]any)
+		if !ok {
+			kept = append(kept, groupMap)
+			continue
+		}
+		hkept := make([]any, 0, len(hooksSlice))
+		removedInGroup := false
+		for _, rawHook := range hooksSlice {
+			hookMap, ok := rawHook.(map[string]any)
+			if !ok {
+				hkept = append(hkept, rawHook)
+				continue
 			}
+			existingCmd, _ := hookMap["command"].(string)
+			if strings.Contains(existingCmd, a.hookSubcommand()) {
+				removedInGroup = true
+				removedAny = true
+				continue
+			}
+			hkept = append(hkept, hookMap)
 		}
-		if len(hkept) > 0 {
-			g.Hooks = hkept
-			kept = append(kept, g)
+		if removedInGroup {
+			if len(hkept) > 0 {
+				groupMap["hooks"] = hkept
+				kept = append(kept, groupMap)
+			}
+		} else {
+			kept = append(kept, groupMap)
 		}
+	}
+	if !removedAny {
+		return nil
 	}
 	if len(kept) == 0 {
 		delete(hooksMap, "Stop")
@@ -174,9 +249,20 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	if hooksMap == nil {
 		return agent.CheckResult{ConfigPath: path, Detail: "Stop hook not registered"}
 	}
-	for _, g := range decodeHookGroups(hooksMap["Stop"]) {
-		for _, h := range g.Hooks {
-			if strings.Contains(h.Command, a.hookSubcommand()) {
+	groups, _ := hooksMap["Stop"].([]any)
+	for _, rawGroup := range groups {
+		groupMap, ok := rawGroup.(map[string]any)
+		if !ok {
+			continue
+		}
+		hooksSlice, _ := groupMap["hooks"].([]any)
+		for _, rawHook := range hooksSlice {
+			hookMap, ok := rawHook.(map[string]any)
+			if !ok {
+				continue
+			}
+			existingCmd, _ := hookMap["command"].(string)
+			if strings.Contains(existingCmd, a.hookSubcommand()) {
 				return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Stop hook registered"}
 			}
 		}
@@ -320,16 +406,6 @@ func quoteShellPath(p string) string {
 	return p
 }
 
-type hookCommand struct {
-	Type    string `json:"type"`
-	Command string `json:"command"`
-}
-
-type hookGroup struct {
-	Matcher string        `json:"matcher,omitempty"`
-	Hooks   []hookCommand `json:"hooks"`
-}
-
 func readJSONMap(path string) (map[string]any, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -341,8 +417,10 @@ func readJSONMap(path string) (map[string]any, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return map[string]any{}, nil
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if m == nil {
@@ -362,17 +440,4 @@ func writeJSONMap(path string, m map[string]any) error {
 		return err
 	}
 	return os.Rename(tmp, path)
-}
-
-func decodeHookGroups(v any) []hookGroup {
-	if v == nil {
-		return nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil
-	}
-	var groups []hookGroup
-	_ = json.Unmarshal(b, &groups)
-	return groups
 }

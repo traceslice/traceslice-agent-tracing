@@ -2,6 +2,7 @@ package grokbuild
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,18 +126,30 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 
 	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
 	for _, evName := range grokBuildHookEvents {
-		entries := decodeHooks(hooksMap[evName])
+		entries, _ := hooksMap[evName].([]any)
 		updated := false
-		for i := range entries {
-			if isOurHookCommand(entries[i].Command) {
-				entries[i].Command = cmd
-				updated = true
+		newEntries := make([]any, 0, len(entries)+1)
+		for _, rawEntry := range entries {
+			entryMap, ok := rawEntry.(map[string]any)
+			if !ok {
+				newEntries = append(newEntries, rawEntry)
+				continue
 			}
+			existingCmd, _ := entryMap["command"].(string)
+			if isOurHookCommand(existingCmd) {
+				if !updated {
+					entryMap["command"] = cmd
+					newEntries = append(newEntries, entryMap)
+					updated = true
+				}
+				continue
+			}
+			newEntries = append(newEntries, entryMap)
 		}
 		if !updated {
-			entries = append(entries, hookEntry{Command: cmd})
+			newEntries = append(newEntries, map[string]any{"command": cmd})
 		}
-		hooksMap[evName] = entries
+		hooksMap[evName] = newEntries
 	}
 	root["hooks"] = hooksMap
 
@@ -166,12 +179,31 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 		return nil
 	}
 	for _, evName := range grokBuildHookEvents {
-		entries := decodeHooks(hooksMap[evName])
-		var kept []hookEntry
-		for _, e := range entries {
-			if !isOurHookCommand(e.Command) {
-				kept = append(kept, e)
+		rawList, exists := hooksMap[evName]
+		if !exists {
+			continue
+		}
+		entries, ok := rawList.([]any)
+		if !ok {
+			continue
+		}
+		kept := make([]any, 0, len(entries))
+		removedAny := false
+		for _, rawEntry := range entries {
+			entryMap, ok := rawEntry.(map[string]any)
+			if !ok {
+				kept = append(kept, rawEntry)
+				continue
 			}
+			existingCmd, _ := entryMap["command"].(string)
+			if isOurHookCommand(existingCmd) {
+				removedAny = true
+				continue
+			}
+			kept = append(kept, entryMap)
+		}
+		if !removedAny {
+			continue
 		}
 		if len(kept) == 0 {
 			delete(hooksMap, evName)
@@ -197,8 +229,14 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	if hooksMap == nil {
 		return agent.CheckResult{ConfigPath: path, Detail: "Grok Build hooks not registered"}
 	}
-	for _, e := range decodeHooks(hooksMap["stop"]) {
-		if strings.Contains(e.Command, hookSubcommand) {
+	entries, _ := hooksMap["stop"].([]any)
+	for _, rawEntry := range entries {
+		entryMap, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		existingCmd, _ := entryMap["command"].(string)
+		if strings.Contains(existingCmd, hookSubcommand) {
 			return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Grok Build lifecycle hooks registered"}
 		}
 	}
@@ -745,10 +783,6 @@ func bufferedEventToToolCall(ev bufferedRecord, lineNo int) (ir.ToolCall, bool) 
 	}
 }
 
-type hookEntry struct {
-	Command string `json:"command"`
-}
-
 type rawEvent struct {
 	ConversationID string            `json:"conversation_id"`
 	SessionID      string            `json:"session_id"`
@@ -1004,19 +1038,6 @@ func quoteShellPath(p string) string {
 	return p
 }
 
-func decodeHooks(v any) []hookEntry {
-	if v == nil {
-		return nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil
-	}
-	var out []hookEntry
-	_ = json.Unmarshal(b, &out)
-	return out
-}
-
 func readJSONMap(path string) (map[string]any, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1028,8 +1049,10 @@ func readJSONMap(path string) (map[string]any, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return map[string]any{}, nil
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if m == nil {

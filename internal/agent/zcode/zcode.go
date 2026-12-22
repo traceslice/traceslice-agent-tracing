@@ -2,6 +2,7 @@ package zcode
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,28 +93,59 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		eventsMap = map[string]any{}
 	}
 
-	groups := decodeHookGroups(eventsMap["Stop"])
-	desired := zcodeHookCommand{
-		Type:      "process",
-		Command:   opts.BinaryPath,
-		Args:      []string{"hook", AgentName},
-		TimeoutMs: 15000,
+	groups, _ := eventsMap["Stop"].([]any)
+	desired := map[string]any{
+		"type":      "process",
+		"command":   opts.BinaryPath,
+		"args":      []any{"hook", AgentName},
+		"timeoutMs": 15000,
 	}
 	updated := false
-	for i := range groups {
-		for j := range groups[i].Hooks {
-			if isOurHook(groups[i].Hooks[j]) {
-				groups[i].Hooks[j] = desired
-				updated = true
+	newGroups := make([]any, 0, len(groups)+1)
+	for _, rawGroup := range groups {
+		groupMap, ok := rawGroup.(map[string]any)
+		if !ok {
+			newGroups = append(newGroups, rawGroup)
+			continue
+		}
+		hooksSlice, ok := groupMap["hooks"].([]any)
+		if !ok {
+			newGroups = append(newGroups, groupMap)
+			continue
+		}
+		newHooks := make([]any, 0, len(hooksSlice))
+		matchedInGroup := false
+		for _, rawHook := range hooksSlice {
+			hookMap, ok := rawHook.(map[string]any)
+			if !ok {
+				newHooks = append(newHooks, rawHook)
+				continue
 			}
+			if isOurHookMap(hookMap) {
+				matchedInGroup = true
+				if !updated {
+					newHooks = append(newHooks, desired)
+					updated = true
+				}
+				continue
+			}
+			newHooks = append(newHooks, hookMap)
+		}
+		if matchedInGroup {
+			if len(newHooks) > 0 {
+				groupMap["hooks"] = newHooks
+				newGroups = append(newGroups, groupMap)
+			}
+		} else {
+			newGroups = append(newGroups, groupMap)
 		}
 	}
 	if !updated {
-		groups = append(groups, zcodeHookGroup{
-			Hooks: []zcodeHookCommand{desired},
+		newGroups = append(newGroups, map[string]any{
+			"hooks": []any{desired},
 		})
 	}
-	eventsMap["Stop"] = groups
+	eventsMap["Stop"] = newGroups
 	hooksMap["events"] = eventsMap
 	root["hooks"] = hooksMap
 
@@ -148,19 +180,53 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 		return nil
 	}
 
-	groups := decodeHookGroups(eventsMap["Stop"])
-	var kept []zcodeHookGroup
-	for _, g := range groups {
-		var hkept []zcodeHookCommand
-		for _, h := range g.Hooks {
-			if !isOurHook(h) {
-				hkept = append(hkept, h)
+	rawStop, exists := eventsMap["Stop"]
+	if !exists {
+		return nil
+	}
+	groups, ok := rawStop.([]any)
+	if !ok {
+		return nil
+	}
+	kept := make([]any, 0, len(groups))
+	removedAny := false
+	for _, rawGroup := range groups {
+		groupMap, ok := rawGroup.(map[string]any)
+		if !ok {
+			kept = append(kept, rawGroup)
+			continue
+		}
+		hooksSlice, ok := groupMap["hooks"].([]any)
+		if !ok {
+			kept = append(kept, groupMap)
+			continue
+		}
+		hkept := make([]any, 0, len(hooksSlice))
+		removedInGroup := false
+		for _, rawHook := range hooksSlice {
+			hookMap, ok := rawHook.(map[string]any)
+			if !ok {
+				hkept = append(hkept, rawHook)
+				continue
 			}
+			if isOurHookMap(hookMap) {
+				removedInGroup = true
+				removedAny = true
+				continue
+			}
+			hkept = append(hkept, hookMap)
 		}
-		if len(hkept) > 0 {
-			g.Hooks = hkept
-			kept = append(kept, g)
+		if removedInGroup {
+			if len(hkept) > 0 {
+				groupMap["hooks"] = hkept
+				kept = append(kept, groupMap)
+			}
+		} else {
+			kept = append(kept, groupMap)
 		}
+	}
+	if !removedAny {
+		return nil
 	}
 	if len(kept) == 0 {
 		delete(eventsMap, "Stop")
@@ -193,12 +259,25 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	eventsMap, _ := hooksMap["events"].(map[string]any)
 	found := false
 	if eventsMap != nil {
-		for _, g := range decodeHookGroups(eventsMap["Stop"]) {
-			for _, h := range g.Hooks {
-				if isOurHook(h) {
+		groups, _ := eventsMap["Stop"].([]any)
+		for _, rawGroup := range groups {
+			groupMap, ok := rawGroup.(map[string]any)
+			if !ok {
+				continue
+			}
+			hooksSlice, _ := groupMap["hooks"].([]any)
+			for _, rawHook := range hooksSlice {
+				hookMap, ok := rawHook.(map[string]any)
+				if !ok {
+					continue
+				}
+				if isOurHookMap(hookMap) {
 					found = true
 					break
 				}
+			}
+			if found {
+				break
 			}
 		}
 	}
@@ -660,26 +739,19 @@ type zcodeTokenUsage struct {
 	ReasoningTokens  int64 `json:"reasoningTokens"`
 }
 
-// --- ZCode hooks config types ---
+// --- ZCode hooks config helpers ---
 
-type zcodeHookCommand struct {
-	Type      string   `json:"type"`
-	Command   string   `json:"command"`
-	Args      []string `json:"args,omitempty"`
-	TimeoutMs int      `json:"timeoutMs,omitempty"`
-}
-
-type zcodeHookGroup struct {
-	Matcher string             `json:"matcher,omitempty"`
-	Hooks   []zcodeHookCommand `json:"hooks"`
-}
-
-func isOurHook(h zcodeHookCommand) bool {
-	if strings.Contains(h.Command, "traceslice-agent-tracing") {
-		if len(h.Args) >= 2 && h.Args[0] == "hook" && h.Args[1] == AgentName {
-			return true
+func isOurHookMap(h map[string]any) bool {
+	cmd, _ := h["command"].(string)
+	if strings.Contains(cmd, "traceslice-agent-tracing") {
+		if args, ok := h["args"].([]any); ok && len(args) >= 2 {
+			a0, _ := args[0].(string)
+			a1, _ := args[1].(string)
+			if a0 == "hook" && a1 == AgentName {
+				return true
+			}
 		}
-		if strings.Contains(h.Command, "hook "+AgentName) {
+		if strings.Contains(cmd, "hook "+AgentName) {
 			return true
 		}
 	}
@@ -916,8 +988,10 @@ func readJSONMap(path string) (map[string]any, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return map[string]any{}, nil
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if m == nil {
@@ -937,17 +1011,4 @@ func writeJSONMap(path string, m map[string]any) error {
 		return err
 	}
 	return os.Rename(tmp, path)
-}
-
-func decodeHookGroups(v any) []zcodeHookGroup {
-	if v == nil {
-		return nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil
-	}
-	var groups []zcodeHookGroup
-	_ = json.Unmarshal(b, &groups)
-	return groups
 }

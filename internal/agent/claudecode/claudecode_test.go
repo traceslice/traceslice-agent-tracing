@@ -1,8 +1,11 @@
 package claudecode
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -43,6 +46,108 @@ func TestInstallCheckUninstallPreservesSettings(t *testing.T) {
 	}
 	if st := ad.Check(opts); st.Installed {
 		t.Fatalf("expected Installed=false after Uninstall")
+	}
+}
+
+func TestInstallUninstallPreservesThirdPartyHooksAndUnknownFields(t *testing.T) {
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(claudeDir, "settings.json")
+	orig := `{
+  "theme": "dark",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "/opt/audit.sh", "timeout": 15}
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "description": "third-party notifier",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/notify.sh",
+            "timeout": 30,
+            "async": true,
+            "statusMessage": "Notifying..."
+          },
+          {
+            "type": "prompt",
+            "prompt": "Summarize work",
+            "model": "claude-haiku-4-5",
+            "x_custom": {"k": "v"}
+          }
+        ]
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(settingsPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := &Adapter{HomeDir: home}
+	opts1 := agent.InstallOptions{BinaryPath: "/usr/local/bin/traceslice-agent-tracing", Scope: "global"}
+	opts2 := agent.InstallOptions{BinaryPath: "/opt/bin/traceslice-agent-tracing", Scope: "global"}
+
+	if _, err := ad.Install(opts1); err != nil {
+		t.Fatalf("Install #1: %v", err)
+	}
+	if _, err := ad.Install(opts2); err != nil {
+		t.Fatalf("Install #2: %v", err)
+	}
+	if st := ad.Check(opts2); !st.Installed {
+		t.Fatalf("expected Installed=true, got %+v", st)
+	}
+
+	// Verify idempotency: only 2 groups in Stop (original third-party + 1 TraceSlice).
+	afterInstallRaw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decInstall := json.NewDecoder(bytes.NewReader(afterInstallRaw))
+	decInstall.UseNumber()
+	var afterInstall map[string]any
+	if err := decInstall.Decode(&afterInstall); err != nil {
+		t.Fatal(err)
+	}
+	stopGroups := afterInstall["hooks"].(map[string]any)["Stop"].([]any)
+	if len(stopGroups) != 2 {
+		t.Fatalf("expected 2 Stop groups after repeated Install, got %d: %s", len(stopGroups), string(afterInstallRaw))
+	}
+
+	if err := ad.Uninstall(opts2); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if st := ad.Check(opts2); st.Installed {
+		t.Fatalf("expected Installed=false after Uninstall")
+	}
+
+	afterUninstallRaw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want map[string]any
+	decGot := json.NewDecoder(bytes.NewReader(afterUninstallRaw))
+	decGot.UseNumber()
+	if err := decGot.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	decWant := json.NewDecoder(bytes.NewReader([]byte(orig)))
+	decWant.UseNumber()
+	if err := decWant.Decode(&want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("settings.json after Uninstall mismatch:\ngot:  %s\nwant: %s", string(afterUninstallRaw), orig)
 	}
 }
 

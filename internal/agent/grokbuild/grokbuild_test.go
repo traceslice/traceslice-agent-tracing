@@ -1,8 +1,11 @@
 package grokbuild
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -25,6 +28,192 @@ func TestInstallCheckUninstall(t *testing.T) {
 	}
 	if chk := ad.Check(opts); chk.Installed {
 		t.Fatalf("expected Installed=false after Uninstall")
+	}
+}
+
+func decodeJSONStrict(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		t.Fatalf("decode json: %v\n%s", err, string(data))
+	}
+	return m
+}
+
+func TestInstallUninstallPreservesThirdPartyHooksAndLegacyCursor(t *testing.T) {
+	home := t.TempDir()
+	cursorDir := filepath.Join(home, ".cursor")
+	if err := os.MkdirAll(cursorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hooksPath := filepath.Join(cursorDir, "hooks.json")
+
+	// Pre-existing config with third-party hooks carrying type, timeout, matcher, and unknown fields,
+	// plus legacy `hook cursor` entries positioned between third-party hooks.
+	origWithLegacy := `{
+  "version": 1,
+  "custom_top_level": {"enabled": true, "retries": 3},
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "command": "/usr/local/bin/lint-check",
+        "matcher": "Edit|Write",
+        "timeout": 10,
+        "x_custom": {"nested": [1, 2]}
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "type": "command",
+        "command": "/opt/third-party/before-prompt",
+        "timeout": 30,
+        "matcher": ".*",
+        "async": true
+      },
+      {
+        "command": "/old/bin/traceslice-agent-tracing hook cursor"
+      }
+    ],
+    "stop": [
+      {
+        "type": "command",
+        "command": "/opt/third-party/stop-first",
+        "timeout": 20,
+        "matcher": "all",
+        "env": {"FOO": "bar"}
+      },
+      {
+        "command": "/old/bin/traceslice-agent-tracing hook cursor"
+      },
+      {
+        "type": "prompt",
+        "command": "/opt/third-party/stop-last",
+        "timeout": 45,
+        "unknown_flag": "keep-me"
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(hooksPath, []byte(origWithLegacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expected state after uninstalling all TraceSlice hooks (legacy or current).
+	expectedWithoutOurs := `{
+  "version": 1,
+  "custom_top_level": {"enabled": true, "retries": 3},
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "command": "/usr/local/bin/lint-check",
+        "matcher": "Edit|Write",
+        "timeout": 10,
+        "x_custom": {"nested": [1, 2]}
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "type": "command",
+        "command": "/opt/third-party/before-prompt",
+        "timeout": 30,
+        "matcher": ".*",
+        "async": true
+      }
+    ],
+    "stop": [
+      {
+        "type": "command",
+        "command": "/opt/third-party/stop-first",
+        "timeout": 20,
+        "matcher": "all",
+        "env": {"FOO": "bar"}
+      },
+      {
+        "type": "prompt",
+        "command": "/opt/third-party/stop-last",
+        "timeout": 45,
+        "unknown_flag": "keep-me"
+      }
+    ]
+  }
+}`
+
+	ad := &Adapter{HomeDir: home, BufferDir: filepath.Join(home, "buf")}
+	opts1 := agent.InstallOptions{BinaryPath: "/usr/local/bin/traceslice-agent-tracing", Scope: "global"}
+	opts2 := agent.InstallOptions{BinaryPath: "/opt/new/traceslice-agent-tracing", Scope: "global"}
+
+	// First Install upgrades legacy `hook cursor` in-place.
+	if _, err := ad.Install(opts1); err != nil {
+		t.Fatalf("Install #1: %v", err)
+	}
+	if chk := ad.Check(opts1); !chk.Installed {
+		t.Fatalf("expected Installed=true after Install #1, got %+v", chk)
+	}
+
+	// Second Install (idempotency + binary path update) must not duplicate hooks or lose fields.
+	if _, err := ad.Install(opts2); err != nil {
+		t.Fatalf("Install #2: %v", err)
+	}
+	afterInstallRaw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterInstall := decodeJSONStrict(t, afterInstallRaw)
+	hooksMap := afterInstall["hooks"].(map[string]any)
+	stopHooks := hooksMap["stop"].([]any)
+	if len(stopHooks) != 3 {
+		t.Fatalf("expected 3 stop hooks (2 third-party + 1 upgraded TraceSlice), got %d: %s", len(stopHooks), string(afterInstallRaw))
+	}
+	// Verify relative order was preserved: third-party first, TraceSlice in middle, third-party last.
+	if stopHooks[0].(map[string]any)["command"] != "/opt/third-party/stop-first" ||
+		stopHooks[0].(map[string]any)["timeout"] != json.Number("20") ||
+		stopHooks[0].(map[string]any)["matcher"] != "all" {
+		t.Fatalf("first third-party stop hook mutated: %#v", stopHooks[0])
+	}
+	if stopHooks[1].(map[string]any)["command"] != "/opt/new/traceslice-agent-tracing hook grok-build" {
+		t.Fatalf("expected upgraded TraceSlice hook at index 1, got: %#v", stopHooks[1])
+	}
+	if stopHooks[2].(map[string]any)["command"] != "/opt/third-party/stop-last" ||
+		stopHooks[2].(map[string]any)["type"] != "prompt" ||
+		stopHooks[2].(map[string]any)["unknown_flag"] != "keep-me" {
+		t.Fatalf("last third-party stop hook mutated: %#v", stopHooks[2])
+	}
+
+	// Uninstall removes only TraceSlice hooks; remaining config must be losslessly identical.
+	if err := ad.Uninstall(opts2); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if chk := ad.Check(opts2); chk.Installed {
+		t.Fatalf("expected Installed=false after Uninstall")
+	}
+	afterUninstallRaw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeJSONStrict(t, afterUninstallRaw)
+	want := decodeJSONStrict(t, []byte(expectedWithoutOurs))
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("config after Uninstall mismatch:\ngot:  %s\nwant: %s", string(afterUninstallRaw), expectedWithoutOurs)
+	}
+
+	// Direct Uninstall on legacy `hook cursor` without prior Install must also clean up losslessly.
+	if err := os.WriteFile(hooksPath, []byte(origWithLegacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ad.Uninstall(opts1); err != nil {
+		t.Fatalf("Uninstall legacy: %v", err)
+	}
+	afterLegacyUninstallRaw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLegacy := decodeJSONStrict(t, afterLegacyUninstallRaw)
+	if !reflect.DeepEqual(gotLegacy, want) {
+		t.Fatalf("config after legacy Uninstall mismatch:\ngot:  %s\nwant: %s", string(afterLegacyUninstallRaw), expectedWithoutOurs)
 	}
 }
 

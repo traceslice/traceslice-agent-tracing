@@ -2,9 +2,11 @@ package codex
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -53,6 +55,100 @@ func TestInstallCheckUninstallPreservesNotify(t *testing.T) {
 	st2 := ad.Check(opts)
 	if st2.Installed {
 		t.Fatalf("expected Installed=false after Uninstall")
+	}
+}
+
+func TestInstallUninstallPreservesThirdPartyHooksAndUnknownFields(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hooksPath := filepath.Join(codexDir, "hooks.json")
+	orig := `{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "shell",
+        "hooks": [
+          {"type": "command", "command": "/opt/guard.sh", "timeout": 5}
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "x_owner": "ops",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/codex-stop.sh",
+            "timeout": 20,
+            "async": true,
+            "statusMessage": "Syncing state"
+          }
+        ]
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(hooksPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := &Adapter{HomeDir: home}
+	opts1 := agent.InstallOptions{BinaryPath: "/usr/local/bin/traceslice-agent-tracing", Scope: "global"}
+	opts2 := agent.InstallOptions{BinaryPath: "/opt/bin/traceslice-agent-tracing", Scope: "global"}
+
+	if _, err := ad.Install(opts1); err != nil {
+		t.Fatalf("Install #1: %v", err)
+	}
+	if _, err := ad.Install(opts2); err != nil {
+		t.Fatalf("Install #2: %v", err)
+	}
+	if st := ad.Check(opts2); !st.Installed {
+		t.Fatalf("expected Installed=true, got %+v", st)
+	}
+
+	afterInstallRaw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterInstall map[string]any
+	decInstall := json.NewDecoder(bytes.NewReader(afterInstallRaw))
+	decInstall.UseNumber()
+	if err := decInstall.Decode(&afterInstall); err != nil {
+		t.Fatal(err)
+	}
+	stopGroups := afterInstall["hooks"].(map[string]any)["Stop"].([]any)
+	if len(stopGroups) != 2 {
+		t.Fatalf("expected 2 Stop groups after repeated Install, got %d: %s", len(stopGroups), string(afterInstallRaw))
+	}
+
+	if err := ad.Uninstall(opts2); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if st := ad.Check(opts2); st.Installed {
+		t.Fatalf("expected Installed=false after Uninstall")
+	}
+
+	afterUninstallRaw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want map[string]any
+	decGot := json.NewDecoder(bytes.NewReader(afterUninstallRaw))
+	decGot.UseNumber()
+	if err := decGot.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	decWant := json.NewDecoder(bytes.NewReader([]byte(orig)))
+	decWant.UseNumber()
+	if err := decWant.Decode(&want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hooks.json after Uninstall mismatch:\ngot:  %s\nwant: %s", string(afterUninstallRaw), orig)
 	}
 }
 
