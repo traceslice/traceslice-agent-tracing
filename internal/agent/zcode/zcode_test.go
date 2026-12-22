@@ -256,3 +256,152 @@ func TestParseModelIOExtractsToolDefinitionsAndBodySystemFallback(t *testing.T) 
 		t.Fatalf("expected fallback to toolNames when body.tools absent, got %+v", t1.LLMCalls[0].ToolDefinitions)
 	}
 }
+
+func TestResolveTranscriptIgnoresSyntheticHookStub(t *testing.T) {
+	home := t.TempDir()
+	rolloutDir := filepath.Join(home, ".zcode", "cli", "rollout")
+	if err := os.MkdirAll(rolloutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "sess_a3bdb1f2-9e2f-47db-94c8-b8cec1195121"
+	rolloutPath := filepath.Join(rolloutDir, "model-io-"+sessionID+".jsonl")
+	if err := os.WriteFile(rolloutPath, []byte(`{"type":"model_io","sessionId":"`+sessionID+`"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate ZCode's Stop hook synthetic temporary transcript_path: <tmpdir>/zcode-hook-xxxx/transcript.jsonl
+	stubDir := filepath.Join(t.TempDir(), "zcode-hook-AbCdEf")
+	if err := os.MkdirAll(stubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubPath := filepath.Join(stubDir, "transcript.jsonl")
+	if err := os.WriteFile(stubPath, []byte(`{"message":{"content":[{"text":"hi","type":"text"}],"role":"assistant"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := NewWithHome(home)
+	got, err := ad.ResolveTranscript(agent.HookEvent{
+		SessionID:      sessionID,
+		TranscriptPath: stubPath,
+		EventName:      "Stop",
+	})
+	if err != nil {
+		t.Fatalf("ResolveTranscript: %v", err)
+	}
+	if got != rolloutPath {
+		t.Fatalf("expected rollout %s, got %s", rolloutPath, got)
+	}
+
+	// When no rollout exists for an unknown session, do not fall back to the synthetic hook stub.
+	if _, err := ad.ResolveTranscript(agent.HookEvent{
+		SessionID:      "sess_missing",
+		TranscriptPath: stubPath,
+		EventName:      "Stop",
+	}); err == nil {
+		t.Fatalf("expected error when only synthetic hook stub exists")
+	}
+
+	// Explicit non-stub Claude-compatible transcript path still works when no rollout matches.
+	explicitPath := filepath.Join(t.TempDir(), "custom-transcript.jsonl")
+	if err := os.WriteFile(explicitPath, []byte(`{"type":"user","message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ad.ResolveTranscript(agent.HookEvent{
+		SessionID:      "sess_missing",
+		TranscriptPath: explicitPath,
+	})
+	if err != nil {
+		t.Fatalf("ResolveTranscript explicit fallback: %v", err)
+	}
+	if got != explicitPath {
+		t.Fatalf("expected explicit path %s, got %s", explicitPath, got)
+	}
+}
+
+func TestParseModelIOMultipleParallelToolCalls(t *testing.T) {
+	// Multiple tool calls in one response trigger Go slice reallocation on turn.ToolCalls.
+	// Every tool call must still receive its result and non-zero duration from the next request.
+	rollout := strings.Join([]string{
+		`{"type":"model_io","sessionId":"sess_multi","turnId":"turn_1","requestId":"req_1","querySource":"main_turn","startedAt":"2026-12-22T14:56:47.215Z","completedAt":"2026-12-22T14:56:54.752Z","model":{"modelId":"GLM-5.4","providerId":"account:bigmodel"},"request":{"messages":[{"role":"user","content":"inspect repo"}]},"response":{"responseId":"resp_1","finishReason":"tool-calls","toolCalls":[{"id":"call_1","name":"Bash","input":{"command":"ls"}},{"id":"call_2","name":"Read","input":{"file":"README.md"}},{"id":"call_3","name":"Read","input":{"file":"go.mod"}}]}}`,
+		`{"type":"model_io","sessionId":"sess_multi","turnId":"turn_1","requestId":"req_2","querySource":"main_turn","startedAt":"2026-12-22T14:57:02.166Z","completedAt":"2026-12-22T14:57:08.509Z","model":{"modelId":"GLM-5.4","providerId":"account:bigmodel"},"request":{"messages":[{"role":"user","content":"inspect repo"},{"role":"tool","toolCallId":"call_1","toolName":"Bash","content":"out_1"},{"role":"tool","toolCallId":"call_2","toolName":"Read","content":"out_2"},{"role":"tool","toolCallId":"call_3","toolName":"Read","content":"out_3"}]},"response":{"responseId":"resp_2","finishReason":"stop","text":"done"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "model-io-sess_multi.jsonl")
+	if err := os.WriteFile(p, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 || len(turns[0].ToolCalls) != 3 {
+		t.Fatalf("expected 1 turn with 3 tool calls, got %+v", turns)
+	}
+	wantResults := []string{"out_1", "out_2", "out_3"}
+	for i, tc := range turns[0].ToolCalls {
+		if tc.Result != wantResults[i] {
+			t.Fatalf("tool[%d] (%s) result = %q, want %q", i, tc.CallID, tc.Result, wantResults[i])
+		}
+		if d := tc.EndTime.Sub(tc.StartTime).Milliseconds(); d <= 0 {
+			t.Fatalf("tool[%d] (%s) duration = %dms, want > 0", i, tc.CallID, d)
+		}
+	}
+}
+
+func TestParseModelIOEnrichesToolTimingFromLogs(t *testing.T) {
+	home := t.TempDir()
+	rolloutDir := filepath.Join(home, ".zcode", "cli", "rollout")
+	logDir := filepath.Join(home, ".zcode", "cli", "log")
+	if err := os.MkdirAll(rolloutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rollout := strings.Join([]string{
+		`{"type":"model_io","sessionId":"sess_timing","turnId":"turn_1","requestId":"req_1","querySource":"main_turn","startedAt":"2026-12-22T15:08:10.000Z","completedAt":"2026-12-22T15:08:15.000Z","model":{"modelId":"GLM-5.4"},"request":{"messages":[{"role":"user","content":"run tools"}]},"response":{"responseId":"resp_1","finishReason":"tool-calls","toolCalls":[{"id":"call_a","name":"Bash","input":{"command":"ls"}},{"id":"call_b","name":"Bash","input":{"command":"pwd"}},{"id":"call_c","name":"Read","input":{"file":"README.md"}}]}}`,
+		`{"type":"model_io","sessionId":"sess_timing","turnId":"turn_1","requestId":"req_2","querySource":"main_turn","startedAt":"2026-12-22T15:08:15.500Z","completedAt":"2026-12-22T15:08:16.000Z","model":{"modelId":"GLM-5.4"},"request":{"messages":[{"role":"user","content":"run tools"},{"role":"tool","toolCallId":"call_a","toolName":"Bash","content":"ok_a"},{"role":"tool","toolCallId":"call_b","toolName":"Bash","content":"err_b","isError":true},{"role":"tool","toolCallId":"call_c","toolName":"Read","content":"ok_c"}]},"response":{"responseId":"resp_2","finishReason":"stop","text":"done"}}`,
+	}, "\n")
+
+	rolloutPath := filepath.Join(rolloutDir, "model-io-sess_timing.jsonl")
+	if err := os.WriteFile(rolloutPath, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logContent := strings.Join([]string{
+		`{"timestamp":"2026-12-22T15:08:15.010Z","level":"info","event":"tool.call.started","toolCallId":"call_a"}`,
+		`{"timestamp":"2026-12-22T15:08:15.071Z","level":"info","event":"tool.call.completed","toolCallId":"call_a","durationMs":61}`,
+		`{"timestamp":"2026-12-22T15:08:15.075Z","level":"info","event":"tool.call.started","toolCallId":"call_b"}`,
+		`{"timestamp":"2026-12-22T15:08:15.100Z","level":"error","event":"tool.call.failed","toolCallId":"call_b","durationMs":25}`,
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(logDir, "zcode-2026-12-22.jsonl"), []byte(logContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := NewWithHome(home).ParseTranscript(rolloutPath)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 || len(turns[0].ToolCalls) != 3 {
+		t.Fatalf("expected 1 turn with 3 tool calls, got %+v", turns)
+	}
+
+	gotDur := []int64{
+		turns[0].ToolCalls[0].EndTime.Sub(turns[0].ToolCalls[0].StartTime).Milliseconds(),
+		turns[0].ToolCalls[1].EndTime.Sub(turns[0].ToolCalls[1].StartTime).Milliseconds(),
+		turns[0].ToolCalls[2].EndTime.Sub(turns[0].ToolCalls[2].StartTime).Milliseconds(),
+	}
+	// call_a=61ms (completed), call_b=25ms (failed), call_c=500ms (fallback batch window)
+	wantDur := []int64{61, 25, 500}
+	for i := range wantDur {
+		if gotDur[i] != wantDur[i] {
+			t.Fatalf("tool[%d] duration = %dms, want %dms", i, gotDur[i], wantDur[i])
+		}
+	}
+	// Verify serial start times were preserved (call_b started after call_a ended)
+	if !turns[0].ToolCalls[1].StartTime.After(turns[0].ToolCalls[0].EndTime) {
+		t.Fatalf("expected call_b (%v) to start after call_a ended (%v)", turns[0].ToolCalls[1].StartTime, turns[0].ToolCalls[0].EndTime)
+	}
+}

@@ -156,6 +156,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		ConfigPath: path,
 		Notes: []string{
 			"Registered Stop process hook in " + path + " (hooks.enabled=true)",
+			"Start a new ZCode session (or restart ZCode) so the updated hooks config takes effect.",
 			"If using project-level hooks in ZCode, authorize the hook via `zcode hooks trust review` and `zcode hooks trust grant`.",
 		},
 	}, nil
@@ -322,10 +323,20 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 
 // ResolveTranscript locates ZCode's rollout JSONL file under ~/.zcode/cli/rollout/model-io-*.jsonl
 // (falling back to ~/.zcode/{projects,sessions,transcripts}).
+//
+// ZCode's Stop hook passes a synthetic temporary `transcript_path`
+// (`<tmpdir>/zcode-hook-*/transcript.jsonl`) containing only a single assistant preview line.
+// We ignore that stub and resolve the real rollout JSONL by session_id instead.
 func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
+	explicitExists := false
 	if ev.TranscriptPath != "" {
 		if _, err := os.Stat(ev.TranscriptPath); err == nil {
-			return ev.TranscriptPath, nil
+			explicitExists = true
+			if !isSyntheticHookTranscript(ev.TranscriptPath) {
+				if isModelIO, err := sniffModelIOFormat(ev.TranscriptPath); err == nil && isModelIO {
+					return ev.TranscriptPath, nil
+				}
+			}
 		}
 	}
 	home, err := a.homeDir()
@@ -354,18 +365,28 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 			return nil
 		})
 	}
-	if len(candidates) == 0 {
-		return "", fmt.Errorf("no zcode rollout jsonl found for session %q", ev.SessionID)
+	if len(candidates) > 0 {
+		sort.Slice(candidates, func(i, j int) bool {
+			ii, err1 := os.Stat(candidates[i])
+			jj, err2 := os.Stat(candidates[j])
+			if err1 != nil || err2 != nil {
+				return candidates[i] > candidates[j]
+			}
+			return ii.ModTime().After(jj.ModTime())
+		})
+		return candidates[0], nil
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		ii, err1 := os.Stat(candidates[i])
-		jj, err2 := os.Stat(candidates[j])
-		if err1 != nil || err2 != nil {
-			return candidates[i] > candidates[j]
-		}
-		return ii.ModTime().After(jj.ModTime())
-	})
-	return candidates[0], nil
+	if explicitExists && !isSyntheticHookTranscript(ev.TranscriptPath) {
+		return ev.TranscriptPath, nil
+	}
+	return "", fmt.Errorf("no zcode rollout jsonl found for session %q", ev.SessionID)
+}
+
+func isSyntheticHookTranscript(path string) bool {
+	if filepath.Base(path) != "transcript.jsonl" {
+		return false
+	}
+	return strings.HasPrefix(filepath.Base(filepath.Dir(path)), "zcode-hook-")
 }
 
 // ParseTranscript parses either ZCode's native `model_io` rollout JSONL or a Claude-compatible JSONL.
@@ -405,7 +426,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		}
 		return res, nil
 	}
-	return parseModelIOTranscript(path, opts)
+	return a.parseModelIOTranscript(path, opts)
 }
 
 func sniffModelIOFormat(path string) (bool, error) {
@@ -432,7 +453,7 @@ func sniffModelIOFormat(path string) (bool, error) {
 	return false, scanner.Err()
 }
 
-func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
+func (a *Adapter) parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return agent.ParseResult{}, fmt.Errorf("open zcode rollout %s: %w", path, err)
@@ -442,7 +463,7 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 	var (
 		turnOrder []*ir.Turn
 		turnByID  = map[string]*ir.Turn{}
-		toolByID  = map[string]*ir.ToolCall{}
+		toolByID  = map[string]zcodeToolRef{}
 		lineNo    int
 		warnings  int
 	)
@@ -543,14 +564,17 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 					}
 				case "tool":
 					if m.ToolCallID != "" {
-						if tc, ok := toolByID[m.ToolCallID]; ok && tc.Result == "" {
-							tc.Result = contentStr
-							tc.IsError = m.IsError
-							if m.IsError && tc.ErrorMessage == "" {
-								tc.ErrorMessage = firstLine(contentStr)
-							}
-							if !startTS.IsZero() && (tc.EndTime.IsZero() || startTS.After(tc.EndTime)) {
-								tc.EndTime = startTS
+						if ref, ok := toolByID[m.ToolCallID]; ok {
+							tc := &ref.turn.ToolCalls[ref.index]
+							if tc.Result == "" {
+								tc.Result = contentStr
+								tc.IsError = m.IsError
+								if m.IsError && tc.ErrorMessage == "" {
+									tc.ErrorMessage = firstLine(contentStr)
+								}
+								if !startTS.IsZero() && (tc.EndTime.IsZero() || startTS.After(tc.EndTime)) {
+									tc.EndTime = startTS
+								}
 							}
 						}
 					}
@@ -653,7 +677,7 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 					StartTime: endTS,
 					EndTime:   endTS,
 				})
-				toolByID[tcID] = &turn.ToolCalls[len(turn.ToolCalls)-1]
+				toolByID[tcID] = zcodeToolRef{turn: turn, index: len(turn.ToolCalls) - 1}
 			}
 			if outMsg.Content != "" || outMsg.Reasoning != "" || len(outMsg.ToolCalls) > 0 {
 				call.Output = []ir.Message{outMsg}
@@ -668,6 +692,10 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 		return agent.ParseResult{}, fmt.Errorf("scan zcode rollout %s: %w", path, err)
 	}
 
+	if len(toolByID) > 0 {
+		a.enrichToolTimingsFromLogs(path, turnOrder, toolByID)
+	}
+
 	turns := make([]ir.Turn, 0, len(turnOrder))
 	for _, t := range turnOrder {
 		turns = append(turns, *t)
@@ -676,6 +704,167 @@ func parseModelIOTranscript(path string, opts agent.ParseOptions) (agent.ParseRe
 		Turns:    turns,
 		Warnings: warnings,
 	}, nil
+}
+
+type zcodeToolRef struct {
+	turn  *ir.Turn
+	index int
+}
+
+type zcodeToolTiming struct {
+	start      time.Time
+	end        time.Time
+	durationMs int64
+}
+
+type zcodeLogEvent struct {
+	Timestamp  string `json:"timestamp"`
+	Event      string `json:"event"`
+	ToolCallID string `json:"toolCallId"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+func (a *Adapter) enrichToolTimingsFromLogs(rolloutPath string, turns []*ir.Turn, toolByID map[string]zcodeToolRef) {
+	logDir := a.resolveLogDir(rolloutPath)
+	if logDir == "" {
+		return
+	}
+	logFiles := findRelevantLogFiles(logDir, turns)
+	if len(logFiles) == 0 {
+		return
+	}
+
+	timings := make(map[string]*zcodeToolTiming, len(toolByID))
+	for _, logPath := range logFiles {
+		scanToolTimingsFromLog(logPath, toolByID, timings)
+	}
+
+	for id, ref := range toolByID {
+		tm, ok := timings[id]
+		if !ok {
+			continue
+		}
+		start, end := tm.start, tm.end
+		if start.IsZero() && !end.IsZero() && tm.durationMs > 0 {
+			start = end.Add(-time.Duration(tm.durationMs) * time.Millisecond)
+		}
+		if end.IsZero() && !start.IsZero() && tm.durationMs > 0 {
+			end = start.Add(time.Duration(tm.durationMs) * time.Millisecond)
+		}
+		if start.IsZero() || end.IsZero() || end.Before(start) {
+			continue
+		}
+		tc := &ref.turn.ToolCalls[ref.index]
+		tc.StartTime = start
+		tc.EndTime = end
+	}
+}
+
+func (a *Adapter) resolveLogDir(rolloutPath string) string {
+	// Prefer sibling ../log next to .../cli/rollout/model-io-*.jsonl.
+	sibling := filepath.Join(filepath.Dir(filepath.Dir(rolloutPath)), "log")
+	if info, err := os.Stat(sibling); err == nil && info.IsDir() {
+		return sibling
+	}
+	home, err := a.homeDir()
+	if err != nil {
+		return ""
+	}
+	defaultLogDir := filepath.Join(home, ".zcode", "cli", "log")
+	if info, err := os.Stat(defaultLogDir); err == nil && info.IsDir() {
+		return defaultLogDir
+	}
+	return ""
+}
+
+func findRelevantLogFiles(logDir string, turns []*ir.Turn) []string {
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return nil
+	}
+	var minTS, maxTS time.Time
+	for _, t := range turns {
+		if !t.StartTime.IsZero() && (minTS.IsZero() || t.StartTime.Before(minTS)) {
+			minTS = t.StartTime
+		}
+		if !t.EndTime.IsZero() && (maxTS.IsZero() || t.EndTime.After(maxTS)) {
+			maxTS = t.EndTime
+		}
+	}
+	// Expand by ±24h to account for local vs UTC date boundaries in zcode-YYYY-MM-DD.jsonl filenames.
+	var minDay, maxDay time.Time
+	if !minTS.IsZero() {
+		minDay = minTS.UTC().Truncate(24 * time.Hour).AddDate(0, 0, -1)
+	}
+	if !maxTS.IsZero() {
+		maxDay = maxTS.UTC().Truncate(24 * time.Hour).AddDate(0, 0, 1)
+	}
+
+	var files []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, "zcode-") || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		datePart := strings.TrimSuffix(strings.TrimPrefix(name, "zcode-"), ".jsonl")
+		if day, err := time.Parse("2006-01-02", datePart); err == nil && !minDay.IsZero() && !maxDay.IsZero() {
+			if day.Before(minDay) || day.After(maxDay) {
+				continue
+			}
+		}
+		files = append(files, filepath.Join(logDir, name))
+	}
+	sort.Strings(files)
+	return files
+}
+
+func scanToolTimingsFromLog(logPath string, needed map[string]zcodeToolRef, timings map[string]*zcodeToolTiming) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.Contains(line, `"tool.call.`) {
+			continue
+		}
+		var ev zcodeLogEvent
+		if json.Unmarshal([]byte(line), &ev) != nil || ev.ToolCallID == "" {
+			continue
+		}
+		if _, ok := needed[ev.ToolCallID]; !ok {
+			continue
+		}
+		ts := parseTimestamp(ev.Timestamp)
+		if ts.IsZero() {
+			continue
+		}
+		tm := timings[ev.ToolCallID]
+		if tm == nil {
+			tm = &zcodeToolTiming{}
+			timings[ev.ToolCallID] = tm
+		}
+		switch ev.Event {
+		case "tool.call.started":
+			if tm.start.IsZero() || ts.Before(tm.start) {
+				tm.start = ts
+			}
+		case "tool.call.completed", "tool.call.failed":
+			if tm.end.IsZero() || ts.After(tm.end) {
+				tm.end = ts
+			}
+			if ev.DurationMs > 0 {
+				tm.durationMs = ev.DurationMs
+			}
+		}
+	}
 }
 
 // --- ZCode model_io schema types ---
