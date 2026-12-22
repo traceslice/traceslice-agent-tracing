@@ -72,6 +72,12 @@ type ContextualTranscriptAdapter interface {
 	ParseTranscriptWithOptions(path string, opts ParseOptions) (ParseResult, error)
 }
 
+// HookResponder is an optional interface for adapters whose host agent expects a JSON
+// response on stdout (e.g. Antigravity's protojson Stop hook contract).
+type HookResponder interface {
+	HookStdout() string
+}
+
 // Adapter is the common interface implemented by every supported agent.
 type Adapter interface {
 	Name() string

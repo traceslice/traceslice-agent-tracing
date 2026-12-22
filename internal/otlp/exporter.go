@@ -622,6 +622,20 @@ func marshalMessages(msgs []ir.Message, maxBytes int) (string, bool) {
 		if len(m.Reasoning) > perMsg/2 {
 			shrunk[i].Reasoning, _ = truncateUTF8(m.Reasoning, perMsg/2)
 		}
+		if len(m.ToolCalls) > 0 {
+			argLimit := perMsg / max(len(m.ToolCalls), 1)
+			if argLimit < 128 {
+				argLimit = 128
+			}
+			tcs := make([]ir.MessageToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				tcs[j] = tc
+				if len(tc.Arguments) > argLimit {
+					tcs[j].Arguments, _ = truncateUTF8(tc.Arguments, argLimit)
+				}
+			}
+			shrunk[i].ToolCalls = tcs
+		}
 	}
 	b2, err := json.Marshal(shrunk)
 	if err != nil {

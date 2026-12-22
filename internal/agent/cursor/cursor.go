@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -17,19 +18,24 @@ import (
 )
 
 const (
-	AgentName      = "cursor"
-	hookSubcommand = "hook cursor"
+	AgentName       = "cursor"
+	hookSubcommand  = "hook cursor"
+	maxHistoryChars = 128 * 1024
 )
 
-var cursorHookEvents = []string{
-	"beforeSubmitPrompt",
-	"afterShellExecution",
-	"afterFileEdit",
-	"afterMCPExecution",
-	"stop",
-}
+var (
+	cursorHookEvents = []string{
+		"beforeSubmitPrompt",
+		"afterShellExecution",
+		"afterFileEdit",
+		"afterMCPExecution",
+		"stop",
+	}
+	cursorTimestampTagRe = regexp.MustCompile(`(?s)^\s*<timestamp>(.*?)</timestamp>\s*`)
+	cursorUserQueryTagRe = regexp.MustCompile(`(?s)<user_query>(.*?)</user_query>`)
+)
 
-// Adapter implements agent.TranscriptAdapter for Cursor Agent.
+// Adapter implements agent.ContextualTranscriptAdapter for Cursor Agent.
 // Cursor emits intermediate tool events across multiple hooks (beforeSubmitPrompt,
 // afterShellExecution, afterFileEdit, afterMCPExecution) and finalizes on `stop`.
 // Intermediate hooks append quickly to a local per-conversation JSONL buffer;
@@ -48,6 +54,11 @@ func New() *Adapter {
 
 func (a *Adapter) Name() string     { return AgentName }
 func (a *Adapter) Mode() agent.Mode { return agent.ModeHookTranscript }
+
+// HookStdout returns an empty JSON object for Cursor's observational/stop hooks.
+func (a *Adapter) HookStdout() string {
+	return "{}\n"
+}
 
 func (a *Adapter) homeDir() (string, error) {
 	if a.HomeDir != "" {
@@ -105,8 +116,8 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		hooksMap = map[string]any{}
 	}
 
+	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
 	for _, evName := range cursorHookEvents {
-		cmd := fmt.Sprintf("%s %s", opts.BinaryPath, hookSubcommand)
 		entries := decodeCursorHooks(hooksMap[evName])
 		updated := false
 		for i := range entries {
@@ -199,27 +210,22 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 		return agent.HookEvent{}, fmt.Errorf("parse cursor hook stdin: %w", err)
 	}
 
-	sid := raw.ConversationID
-	if sid == "" {
-		sid = raw.SessionID
-	}
-	evName := raw.HookEventName
-	if evName == "" {
-		evName = raw.Event
-	}
-	cwd := raw.CWD
+	sid := firstNonEmpty(raw.ConversationID, raw.SessionID)
+	evName := firstNonEmpty(raw.HookEventName, raw.Event)
+	cwd := firstNonEmpty(raw.CWD, raw.WorkDir)
 	if cwd == "" && len(raw.WorkspaceRoots) > 0 {
 		cwd = raw.WorkspaceRoots[0]
 	}
 
-	// Buffer every Cursor hook event so `stop` can merge prompt + tool events even when
-	// Cursor's transcript omits shell/MCP outputs.
+	// Buffer every Cursor intermediate hook event so `stop` can merge prompt timestamps + tool outputs
+	// even when Cursor's transcript omits shell/MCP outputs or timestamps.
 	if sid != "" && evName != "" && evName != "stop" {
-		_ = a.appendBufferedEvent(sid, raw)
+		_ = a.appendBufferedEvent(sid, cwd, raw)
 	}
 
 	return agent.HookEvent{
 		SessionID:      sid,
+		TurnID:         raw.GenerationID,
 		TranscriptPath: raw.TranscriptPath,
 		CWD:            cwd,
 		EventName:      evName,
@@ -254,6 +260,9 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 			if !strings.Contains(p, "agent-transcripts") {
 				return nil
 			}
+			if strings.Contains(p, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
+				return nil
+			}
 			if ev.SessionID == "" || strings.Contains(filepath.Base(p), ev.SessionID) {
 				candidates = append(candidates, p)
 			}
@@ -284,21 +293,39 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 }
 
 // ParseTranscript parses a Cursor transcript JSONL (or buffered hook event JSONL)
-// and merges any buffered shell/file-edit/MCP tool events into the resulting IR turns.
+// and merges any buffered shell/file-edit/MCP tool events into the corresponding IR turns.
 func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
+	res, err := a.ParseTranscriptWithOptions(path, agent.ParseOptions{IncludeUnfinalized: true})
+	if err != nil {
+		return nil, err
+	}
+	return res.Turns, nil
+}
+
+// ParseTranscriptWithOptions parses a Cursor transcript JSONL with diagnostic logging.
+func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open cursor transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("open cursor transcript %s: %w", path, err)
 	}
 	defer f.Close()
 
 	var (
-		turns   []ir.Turn
-		cur     *ir.Turn
-		turnIdx int
-		sid     = strings.TrimSuffix(filepath.Base(path), ".jsonl")
-		lineNo  int
+		turns    []ir.Turn
+		cur      *ir.Turn
+		turnIdx  int
+		sid      = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		history  []ir.Message
+		lineNo   int
+		warnings int
 	)
+
+	warn := func(msg string, args ...any) {
+		warnings++
+		if opts.Logger != nil {
+			opts.Logger.Warn(msg, args...)
+		}
+	}
 
 	flushTurn := func() {
 		if cur == nil {
@@ -321,7 +348,7 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 			continue
 		}
 
-		// Try buffered Cursor hook event first.
+		// 1. Try buffered Cursor hook event first.
 		var ev cursorBufferedRecord
 		if json.Unmarshal([]byte(line), &ev) == nil && ev.HookEventName != "" {
 			ts := parseTimestamp(ev.Timestamp)
@@ -343,69 +370,73 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 					UserInput:      ev.Prompt,
 					LastSourceLine: lineNo,
 				}
-			case "afterShellExecution":
+			case "afterShellExecution", "afterFileEdit", "afterMCPExecution":
 				if cur == nil {
 					turnIdx++
-					cur = &ir.Turn{AgentName: AgentName, SessionID: sid, TurnID: fmt.Sprintf("cursor-turn-%d", turnIdx), Name: "cursor.turn", StartTime: ts, EndTime: ts}
+					cur = &ir.Turn{
+						AgentName: AgentName,
+						SessionID: sid,
+						TurnID:    fmt.Sprintf("cursor-turn-%d", turnIdx),
+						Name:      "cursor.turn",
+						CWD:       ev.CWD,
+						StartTime: ts,
+						EndTime:   ts,
+					}
 				}
-				cur.ToolCalls = append(cur.ToolCalls, ir.ToolCall{
-					CallID:    fmt.Sprintf("shell-%d", lineNo),
-					Name:      "shell",
-					Arguments: ev.Command,
-					Result:    ev.Output,
-					IsError:   ev.ExitCode != nil && *ev.ExitCode != 0,
-					StartTime: ts,
-					EndTime:   ts,
-				})
-				cur.EndTime = ts
-				cur.LastSourceLine = lineNo
-			case "afterFileEdit":
-				if cur == nil {
-					turnIdx++
-					cur = &ir.Turn{AgentName: AgentName, SessionID: sid, TurnID: fmt.Sprintf("cursor-turn-%d", turnIdx), Name: "cursor.turn", StartTime: ts, EndTime: ts}
+				if tc, ok := bufferedEventToToolCall(ev, lineNo); ok {
+					cur.ToolCalls = append(cur.ToolCalls, tc)
 				}
-				cur.ToolCalls = append(cur.ToolCalls, ir.ToolCall{
-					CallID:    fmt.Sprintf("edit-%d", lineNo),
-					Name:      "file_edit",
-					Arguments: ev.FilePath,
-					Result:    ev.Summary,
-					StartTime: ts,
-					EndTime:   ts,
-				})
-				cur.EndTime = ts
-				cur.LastSourceLine = lineNo
-			case "afterMCPExecution":
-				if cur == nil {
-					turnIdx++
-					cur = &ir.Turn{AgentName: AgentName, SessionID: sid, TurnID: fmt.Sprintf("cursor-turn-%d", turnIdx), Name: "cursor.turn", StartTime: ts, EndTime: ts}
+				if !ts.IsZero() && ts.After(cur.EndTime) {
+					cur.EndTime = ts
 				}
-				name := ev.ToolName
-				if name == "" {
-					name = "mcp_tool"
-				}
-				cur.ToolCalls = append(cur.ToolCalls, ir.ToolCall{
-					CallID:    fmt.Sprintf("mcp-%d", lineNo),
-					Name:      name,
-					Arguments: strings.TrimSpace(string(ev.ToolInput)),
-					Result:    ev.Output,
-					StartTime: ts,
-					EndTime:   ts,
-				})
-				cur.EndTime = ts
 				cur.LastSourceLine = lineNo
 			}
 			continue
 		}
 
-		// Otherwise parse generic transcript message line ({role, content, timestamp, model}).
+		// 2. Parse Cursor transcript line: supports both real nested {role, message: {content: [...]}}
+		//    + {type: "turn_ended", status, error} and flat {id, role, model, timestamp, content}.
 		var msg cursorTranscriptLine
-		if json.Unmarshal([]byte(line), &msg) != nil {
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			warn("cursor: skipping malformed JSONL line", "file", filepath.Base(path), "line", lineNo, "err", err)
 			continue
 		}
+
+		if msg.Type == "turn_ended" {
+			if cur != nil {
+				status := strings.ToLower(strings.TrimSpace(msg.Status))
+				errStr := flattenMessageContent(msg.Error)
+				if status == "aborted" || status == "canceled" || status == "cancelled" || status == "error" || errStr != "" {
+					cur.Aborted = true
+					if errStr != "" {
+						cur.StatusMessage = errStr
+					} else if status != "" {
+						cur.StatusMessage = "Turn ended with status: " + status
+					}
+				}
+				cur.LastSourceLine = lineNo
+				flushTurn()
+			}
+			continue
+		}
+
 		ts := parseTimestamp(msg.Timestamp)
-		text := flattenMessageContent(msg.Content)
+		rawContent := msg.Content
+		if len(rawContent) == 0 && msg.Message != nil {
+			rawContent = msg.Message.Content
+		}
+		model := msg.Model
+		if model == "" && msg.Message != nil {
+			model = msg.Message.Model
+		}
+
 		switch strings.ToLower(msg.Role) {
 		case "user":
+			rawText := flattenMessageContent(rawContent)
+			embeddedTS, text := cleanCursorUserText(rawText)
+			if ts.IsZero() && !embeddedTS.IsZero() {
+				ts = embeddedTS
+			}
 			if strings.TrimSpace(text) == "" {
 				continue
 			}
@@ -425,40 +456,121 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				UserInput:      text,
 				LastSourceLine: lineNo,
 			}
+			history = appendCappedHistory(history, ir.Message{Role: "user", Content: text})
+
 		case "assistant":
 			if cur == nil {
 				turnIdx++
-				cur = &ir.Turn{AgentName: AgentName, SessionID: sid, TurnID: fmt.Sprintf("cursor-turn-%d", turnIdx), Name: "cursor.turn", StartTime: ts, EndTime: ts}
+				cur = &ir.Turn{
+					AgentName: AgentName,
+					SessionID: sid,
+					TurnID:    fmt.Sprintf("cursor-turn-%d", turnIdx),
+					Name:      "cursor.turn",
+					StartTime: ts,
+					EndTime:   ts,
+				}
 			}
-			if strings.TrimSpace(text) != "" {
-				cur.FinalOutput = text
-				cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
-					ID:           fmt.Sprintf("cursor-llm-%d", lineNo),
-					Model:        msg.Model,
-					StartTime:    ts,
-					EndTime:      ts,
-					Output:       []ir.Message{{Role: "assistant", Content: text}},
-					FinishReason: "stop",
+			text, thinking, toolUses := parseAssistantContent(rawContent)
+			if strings.TrimSpace(text) == "" && strings.TrimSpace(thinking) == "" && len(toolUses) == 0 {
+				continue
+			}
+
+			outMsg := ir.Message{
+				Role:      "assistant",
+				Content:   text,
+				Reasoning: thinking,
+			}
+			finishReason := "stop"
+			if len(toolUses) > 0 {
+				finishReason = "tool_calls"
+			}
+			for i, tu := range toolUses {
+				callID := tu.ID
+				if callID == "" {
+					callID = fmt.Sprintf("cursor-tc-%d-%d", lineNo, i)
+				}
+				outMsg.ToolCalls = append(outMsg.ToolCalls, ir.MessageToolCall{
+					ID:        callID,
+					Name:      tu.Name,
+					Arguments: tu.Arguments,
+				})
+				cur.ToolCalls = append(cur.ToolCalls, ir.ToolCall{
+					CallID:    callID,
+					Name:      tu.Name,
+					Arguments: tu.Arguments,
+					StartTime: ts,
+					EndTime:   ts,
 				})
 			}
-			if !ts.IsZero() {
+
+			cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
+				ID:           fmt.Sprintf("cursor-llm-%d", lineNo),
+				Provider:     inferProvider(model),
+				Model:        model,
+				StartTime:    ts,
+				EndTime:      ts,
+				Input:        cloneMessages(history),
+				Output:       []ir.Message{outMsg},
+				FinishReason: finishReason,
+			})
+			history = appendCappedHistory(history, outMsg)
+
+			if strings.TrimSpace(text) != "" {
+				cur.FinalOutput = text
+			}
+			if !ts.IsZero() && ts.After(cur.EndTime) {
 				cur.EndTime = ts
 			}
 			cur.LastSourceLine = lineNo
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan cursor transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("scan cursor transcript %s: %w", path, err)
 	}
 	flushTurn()
 
-	// If we parsed a Cursor transcript file (not the buffer itself), merge any buffered tool events into the latest turn.
+	// If we parsed a Cursor transcript file (not the buffer itself), merge buffered hook events per-turn.
 	if bufPath, err := a.bufferFilePath(sid); err == nil && bufPath != path {
-		if buffered := a.readBufferedTools(bufPath); len(buffered) > 0 && len(turns) > 0 {
-			turns[len(turns)-1].ToolCalls = append(turns[len(turns)-1].ToolCalls, buffered...)
+		if bufferedTurns := a.readBufferedTurns(bufPath); len(bufferedTurns) > 0 && len(turns) > 0 {
+			mergeBufferedTurns(turns, bufferedTurns)
 		}
 	}
-	return turns, nil
+	return agent.ParseResult{
+		Turns:    turns,
+		Warnings: warnings,
+	}, nil
+}
+
+type bufferedTurn struct {
+	StartTime time.Time
+	EndTime   time.Time
+	CWD       string
+	Tools     []ir.ToolCall
+}
+
+func mergeBufferedTurns(turns []ir.Turn, buffered []bufferedTurn) {
+	// Align buffered turns with parsed transcript turns from the end when counts differ
+	// (e.g. if hooks were installed mid-conversation).
+	offset := len(turns) - len(buffered)
+	for i, bt := range buffered {
+		ti := i + offset
+		if ti < 0 || ti >= len(turns) {
+			continue
+		}
+		t := &turns[ti]
+		if t.CWD == "" && bt.CWD != "" {
+			t.CWD = bt.CWD
+		}
+		if t.StartTime.IsZero() && !bt.StartTime.IsZero() {
+			t.StartTime = bt.StartTime
+		}
+		if !bt.EndTime.IsZero() && (t.EndTime.IsZero() || bt.EndTime.After(t.EndTime)) {
+			t.EndTime = bt.EndTime
+		}
+		if len(bt.Tools) > 0 {
+			t.ToolCalls = append(t.ToolCalls, bt.Tools...)
+		}
+	}
 }
 
 func (a *Adapter) bufferFilePath(sessionID string) (string, error) {
@@ -470,7 +582,7 @@ func (a *Adapter) bufferFilePath(sessionID string) (string, error) {
 	return filepath.Join(dir, safe+".jsonl"), nil
 }
 
-func (a *Adapter) appendBufferedEvent(sessionID string, raw cursorRawEvent) error {
+func (a *Adapter) appendBufferedEvent(sessionID, cwd string, raw cursorRawEvent) error {
 	p, err := a.bufferFilePath(sessionID)
 	if err != nil {
 		return err
@@ -478,21 +590,32 @@ func (a *Adapter) appendBufferedEvent(sessionID string, raw cursorRawEvent) erro
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
+	output := raw.Output
+	if output == "" && (raw.Stdout != "" || raw.Stderr != "") {
+		output = strings.TrimSpace(strings.Join(nonEmpty(raw.Stdout, raw.Stderr), "\n"))
+	}
+	if output == "" && len(raw.ResultJSON) > 0 {
+		output = flattenMessageContent(raw.ResultJSON)
+	}
+	summary := raw.Summary
+	if summary == "" && len(raw.Edits) > 0 {
+		summary = fmt.Sprintf("%d edit(s)", len(raw.Edits))
+	}
 	rec := cursorBufferedRecord{
 		Timestamp:      time.Now().UTC().Format(time.RFC3339Nano),
 		ConversationID: sessionID,
-		HookEventName:  raw.HookEventName,
-		CWD:            raw.CWD,
+		HookEventName:  firstNonEmpty(raw.HookEventName, raw.Event),
+		CWD:            cwd,
 		Prompt:         raw.Prompt,
 		Command:        raw.Command,
-		Output:         raw.Output,
+		Output:         output,
 		ExitCode:       raw.ExitCode,
+		DurationMs:     raw.Duration,
 		FilePath:       raw.FilePath,
+		Summary:        summary,
 		ToolName:       raw.ToolName,
+		MCPServerName:  raw.MCPServerName,
 		ToolInput:      raw.ToolInput,
-	}
-	if rec.HookEventName == "" {
-		rec.HookEventName = raw.Event
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
@@ -507,15 +630,17 @@ func (a *Adapter) appendBufferedEvent(sessionID string, raw cursorRawEvent) erro
 	return err
 }
 
-func (a *Adapter) readBufferedTools(path string) []ir.ToolCall {
+func (a *Adapter) readBufferedTurns(path string) []bufferedTurn {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
 
-	var out []ir.ToolCall
+	var turns []bufferedTurn
+	var cur *bufferedTurn
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -524,42 +649,85 @@ func (a *Adapter) readBufferedTools(path string) []ir.ToolCall {
 			continue
 		}
 		ts := parseTimestamp(ev.Timestamp)
-		switch ev.HookEventName {
-		case "afterShellExecution":
-			out = append(out, ir.ToolCall{
-				CallID:    fmt.Sprintf("shell-%d", lineNo),
-				Name:      "shell",
-				Arguments: ev.Command,
-				Result:    ev.Output,
-				IsError:   ev.ExitCode != nil && *ev.ExitCode != 0,
-				StartTime: ts,
-				EndTime:   ts,
-			})
-		case "afterFileEdit":
-			out = append(out, ir.ToolCall{
-				CallID:    fmt.Sprintf("edit-%d", lineNo),
-				Name:      "file_edit",
-				Arguments: ev.FilePath,
-				Result:    ev.Summary,
-				StartTime: ts,
-				EndTime:   ts,
-			})
-		case "afterMCPExecution":
-			name := ev.ToolName
-			if name == "" {
-				name = "mcp_tool"
+		if ev.HookEventName == "beforeSubmitPrompt" {
+			if cur != nil {
+				turns = append(turns, *cur)
 			}
-			out = append(out, ir.ToolCall{
-				CallID:    fmt.Sprintf("mcp-%d", lineNo),
-				Name:      name,
-				Arguments: strings.TrimSpace(string(ev.ToolInput)),
-				Result:    ev.Output,
+			cur = &bufferedTurn{
 				StartTime: ts,
 				EndTime:   ts,
-			})
+				CWD:       ev.CWD,
+			}
+			continue
+		}
+		if tc, ok := bufferedEventToToolCall(ev, lineNo); ok {
+			if cur == nil {
+				cur = &bufferedTurn{StartTime: tc.StartTime, EndTime: tc.EndTime, CWD: ev.CWD}
+			}
+			cur.Tools = append(cur.Tools, tc)
+			if !tc.EndTime.IsZero() && tc.EndTime.After(cur.EndTime) {
+				cur.EndTime = tc.EndTime
+			}
 		}
 	}
-	return out
+	if cur != nil {
+		turns = append(turns, *cur)
+	}
+	return turns
+}
+
+func bufferedEventToToolCall(ev cursorBufferedRecord, lineNo int) (ir.ToolCall, bool) {
+	endTS := parseTimestamp(ev.Timestamp)
+	startTS := endTS
+	if !endTS.IsZero() && ev.DurationMs > 0 {
+		startTS = endTS.Add(-time.Duration(ev.DurationMs * float64(time.Millisecond)))
+	}
+
+	switch ev.HookEventName {
+	case "afterShellExecution":
+		isErr := ev.ExitCode != nil && *ev.ExitCode != 0
+		errMsg := ""
+		if isErr {
+			errMsg = fmt.Sprintf("exit code %d", *ev.ExitCode)
+		}
+		return ir.ToolCall{
+			CallID:       fmt.Sprintf("shell-%d", lineNo),
+			Name:         "shell",
+			Arguments:    ev.Command,
+			Result:       ev.Output,
+			IsError:      isErr,
+			ErrorMessage: errMsg,
+			StartTime:    startTS,
+			EndTime:      endTS,
+		}, true
+	case "afterFileEdit":
+		return ir.ToolCall{
+			CallID:    fmt.Sprintf("edit-%d", lineNo),
+			Name:      "file_edit",
+			Arguments: ev.FilePath,
+			Result:    ev.Summary,
+			StartTime: startTS,
+			EndTime:   endTS,
+		}, true
+	case "afterMCPExecution":
+		name := ev.ToolName
+		if name == "" {
+			name = "mcp_tool"
+		}
+		if ev.MCPServerName != "" && !strings.Contains(name, "/") {
+			name = ev.MCPServerName + "/" + name
+		}
+		return ir.ToolCall{
+			CallID:    fmt.Sprintf("mcp-%d", lineNo),
+			Name:      name,
+			Arguments: flattenRawJSON(ev.ToolInput),
+			Result:    ev.Output,
+			StartTime: startTS,
+			EndTime:   endTS,
+		}, true
+	default:
+		return ir.ToolCall{}, false
+	}
 }
 
 type cursorHookEntry struct {
@@ -567,20 +735,30 @@ type cursorHookEntry struct {
 }
 
 type cursorRawEvent struct {
-	ConversationID string          `json:"conversation_id"`
-	SessionID      string          `json:"session_id"`
-	TranscriptPath string          `json:"transcript_path"`
-	HookEventName  string          `json:"hook_event_name"`
-	Event          string          `json:"event"`
-	CWD            string          `json:"cwd"`
-	WorkspaceRoots []string        `json:"workspace_roots"`
-	Prompt         string          `json:"prompt"`
-	Command        string          `json:"command"`
-	Output         string          `json:"output"`
-	ExitCode       *int            `json:"exit_code"`
-	FilePath       string          `json:"file_path"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
+	ConversationID string            `json:"conversation_id"`
+	SessionID      string            `json:"session_id"`
+	GenerationID   string            `json:"generation_id"`
+	TranscriptPath string            `json:"transcript_path"`
+	HookEventName  string            `json:"hook_event_name"`
+	Event          string            `json:"event"`
+	Status         string            `json:"status"`
+	CWD            string            `json:"cwd"`
+	WorkDir        string            `json:"work_dir"`
+	WorkspaceRoots []string          `json:"workspace_roots"`
+	Prompt         string            `json:"prompt"`
+	Command        string            `json:"command"`
+	Output         string            `json:"output"`
+	Stdout         string            `json:"stdout"`
+	Stderr         string            `json:"stderr"`
+	ExitCode       *int              `json:"exit_code"`
+	Duration       float64           `json:"duration"`
+	FilePath       string            `json:"file_path"`
+	Summary        string            `json:"summary"`
+	Edits          []json.RawMessage `json:"edits"`
+	ToolName       string            `json:"tool_name"`
+	MCPServerName  string            `json:"mcp_server_name"`
+	ToolInput      json.RawMessage   `json:"tool_input"`
+	ResultJSON     json.RawMessage   `json:"result_json"`
 }
 
 type cursorBufferedRecord struct {
@@ -592,22 +770,109 @@ type cursorBufferedRecord struct {
 	Command        string          `json:"command,omitempty"`
 	Output         string          `json:"output,omitempty"`
 	ExitCode       *int            `json:"exit_code,omitempty"`
+	DurationMs     float64         `json:"duration_ms,omitempty"`
 	FilePath       string          `json:"file_path,omitempty"`
 	Summary        string          `json:"summary,omitempty"`
 	ToolName       string          `json:"tool_name,omitempty"`
+	MCPServerName  string          `json:"mcp_server_name,omitempty"`
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
 }
 
 type cursorTranscriptLine struct {
-	ID        string          `json:"id"`
-	Role      string          `json:"role"`
-	Model     string          `json:"model"`
-	Timestamp string          `json:"timestamp"`
-	Content   json.RawMessage `json:"content"`
+	ID        string                 `json:"id"`
+	Type      string                 `json:"type"`
+	Role      string                 `json:"role"`
+	Model     string                 `json:"model"`
+	Timestamp string                 `json:"timestamp"`
+	Status    string                 `json:"status"`
+	Error     json.RawMessage        `json:"error"`
+	Content   json.RawMessage        `json:"content"`
+	Message   *cursorTranscriptInner `json:"message"`
+}
+
+type cursorTranscriptInner struct {
+	Model   string          `json:"model"`
+	Content json.RawMessage `json:"content"`
+}
+
+type parsedToolUse struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+func parseAssistantContent(raw json.RawMessage) (string, string, []parsedToolUse) {
+	if len(raw) == 0 {
+		return "", "", nil
+	}
+	var asStr string
+	if json.Unmarshal(raw, &asStr) == nil {
+		return asStr, "", nil
+	}
+	var blocks []struct {
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		Thinking string          `json:"thinking"`
+		ID       string          `json:"id"`
+		Name     string          `json:"name"`
+		Input    json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return flattenMessageContent(raw), "", nil
+	}
+	var texts, thinkings []string
+	var toolUses []parsedToolUse
+	for _, b := range blocks {
+		switch b.Type {
+		case "text", "":
+			if strings.TrimSpace(b.Text) != "" {
+				texts = append(texts, b.Text)
+			}
+		case "thinking":
+			if strings.TrimSpace(b.Thinking) != "" {
+				thinkings = append(thinkings, b.Thinking)
+			}
+		case "tool_use":
+			toolUses = append(toolUses, parsedToolUse{
+				ID:        b.ID,
+				Name:      b.Name,
+				Arguments: flattenRawJSON(b.Input),
+			})
+		}
+	}
+	return strings.Join(texts, "\n"), strings.Join(thinkings, "\n"), toolUses
+}
+
+func cleanCursorUserText(s string) (time.Time, string) {
+	var ts time.Time
+	if m := cursorTimestampTagRe.FindStringSubmatch(s); len(m) == 2 {
+		ts = parseHumanTimestamp(strings.TrimSpace(m[1]))
+		s = strings.TrimSpace(s[len(m[0]):])
+	}
+	if m := cursorUserQueryTagRe.FindStringSubmatch(s); len(m) == 2 {
+		s = strings.TrimSpace(m[1])
+	}
+	return ts, strings.TrimSpace(s)
+}
+
+func parseHumanTimestamp(s string) time.Time {
+	if t := parseTimestamp(s); !t.IsZero() {
+		return t
+	}
+	for _, layout := range []string{
+		"Monday, Jan 2, 2006, 3:04 PM",
+		"Monday, Jan 2, 2006, 3:04:05 PM",
+		"Jan 2, 2006, 3:04 PM",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
 }
 
 func flattenMessageContent(raw json.RawMessage) string {
-	if len(raw) == 0 {
+	if len(raw) == 0 || string(raw) == "null" {
 		return ""
 	}
 	var s string
@@ -624,9 +889,43 @@ func flattenMessageContent(raw json.RawMessage) string {
 				parts = append(parts, b.Text)
 			}
 		}
-		return strings.Join(parts, "\n")
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+func flattenRawJSON(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	var asStr string
+	if json.Unmarshal(raw, &asStr) == nil {
+		return asStr
+	}
+	return s
+}
+
+func inferProvider(model string) string {
+	m := strings.ToLower(model)
+	switch {
+	case m == "":
+		return ""
+	case strings.Contains(m, "claude") || strings.Contains(m, "anthropic"):
+		return "anthropic"
+	case strings.Contains(m, "gpt") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
+		return "openai"
+	case strings.Contains(m, "gemini"):
+		return "google"
+	case strings.Contains(m, "deepseek"):
+		return "deepseek"
+	case strings.Contains(m, "grok"):
+		return "xai"
+	default:
+		return ""
+	}
 }
 
 func parseTimestamp(s string) time.Time {
@@ -640,6 +939,54 @@ func parseTimestamp(s string) time.Time {
 		return t
 	}
 	return time.Time{}
+}
+
+func cloneMessages(in []ir.Message) []ir.Message {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ir.Message, len(in))
+	copy(out, in)
+	return out
+}
+
+func appendCappedHistory(history []ir.Message, msg ir.Message) []ir.Message {
+	history = append(history, msg)
+	total := 0
+	for _, m := range history {
+		total += len(m.Content) + len(m.Reasoning)
+	}
+	for len(history) > 1 && total > maxHistoryChars {
+		total -= len(history[0].Content) + len(history[0].Reasoning)
+		history = history[1:]
+	}
+	return history
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func nonEmpty(vals ...string) []string {
+	var out []string
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			out = append(out, strings.TrimSpace(v))
+		}
+	}
+	return out
+}
+
+func quoteShellPath(p string) string {
+	if strings.ContainsAny(p, " \t'\"") {
+		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	}
+	return p
 }
 
 func decodeCursorHooks(v any) []cursorHookEntry {

@@ -265,6 +265,11 @@ func runHookFailOpen(reg *agent.Registry, args []string) {
 	if _, err := collector.RunHook(context.Background(), ta, os.Stdin, logger); err != nil {
 		logger.Warn("hook export failed (fail-open)", "agent", ad.Name(), "err", err)
 	}
+	if resp, ok := ad.(agent.HookResponder); ok {
+		if out := resp.HookStdout(); out != "" {
+			_, _ = io.WriteString(os.Stdout, out)
+		}
+	}
 }
 
 func runSync(reg *agent.Registry, args []string) error {
@@ -305,8 +310,8 @@ func runSync(reg *agent.Registry, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Synced %s (%s): total=%d new=%d exported=%d skipped_outside_24h=%d\n",
-		ad.Name(), summary.TranscriptPath, summary.TotalTurns, summary.NewTurns, summary.Exported, summary.SkippedWindow)
+	fmt.Printf("Synced %s (%s): total=%d new=%d exported=%d skipped_outside_24h=%d warnings=%d\n",
+		ad.Name(), summary.TranscriptPath, summary.TotalTurns, summary.NewTurns, summary.Exported, summary.SkippedWindow, summary.ParseWarnings)
 	return nil
 }
 

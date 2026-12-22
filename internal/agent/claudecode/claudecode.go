@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	AgentName      = "claude-code"
-	hookSubcommand = "hook claude-code"
+	AgentName       = "claude-code"
+	hookSubcommand  = "hook claude-code"
+	maxHistoryChars = 128 * 1024
 )
 
 // Adapter implements agent.Adapter for Claude Code CLI.
@@ -59,7 +60,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		return agent.InstallResult{}, fmt.Errorf("create claude dir: %w", err)
 	}
 
-	cmd := fmt.Sprintf("%s %s", opts.BinaryPath, hookSubcommand)
+	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
 	if err := upsertStopHook(path, cmd); err != nil {
 		return agent.InstallResult{}, err
 	}
@@ -166,21 +167,40 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 // Multiple streamed assistant entries sharing the same message.id are merged into one LLMCall,
 // and Anthropic's additive input_tokens are converted to OTel GenAI inclusive semantics.
 func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
+	res, err := a.ParseTranscriptWithOptions(path, agent.ParseOptions{IncludeUnfinalized: true})
+	if err != nil {
+		return nil, err
+	}
+	return res.Turns, nil
+}
+
+// ParseTranscriptWithOptions parses a Claude Code session JSONL file with diagnostic logging.
+func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open claude transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("open claude transcript %s: %w", path, err)
 	}
 	defer f.Close()
 
 	var (
-		turns        []ir.Turn
-		cur          *ir.Turn
-		turnIdx      int
-		llmByMsgID   = map[string]int{} // message.id -> index in cur.LLMCalls
-		toolByCallID = map[string]int{} // tool_use.id -> index in cur.ToolCalls
-		history      []ir.Message
-		lineNo       int
+		turns           []ir.Turn
+		cur             *ir.Turn
+		turnIdx         int
+		llmByMsgID      = map[string]int{}             // message.id -> index in cur.LLMCalls
+		toolByCallID    = map[string]int{}             // tool_use.id -> index in cur.ToolCalls
+		msgToolSeen     = map[string]map[string]bool{} // message.id -> set of tool_use.id
+		history         []ir.Message
+		lastBoundaryTS  time.Time
+		lineNo          int
+		warnings        int
 	)
+
+	warn := func(msg string, args ...any) {
+		warnings++
+		if opts.Logger != nil {
+			opts.Logger.Warn(msg, args...)
+		}
+	}
 
 	flushTurn := func() {
 		if cur == nil {
@@ -193,6 +213,7 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 		cur = nil
 		llmByMsgID = map[string]int{}
 		toolByCallID = map[string]int{}
+		msgToolSeen = map[string]map[string]bool{}
 	}
 
 	scanner := bufio.NewScanner(f)
@@ -207,6 +228,7 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 
 		var rec claudeRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			warn("claude-code: skipping malformed JSONL line", "file", filepath.Base(path), "line", lineNo, "err", err)
 			continue
 		}
 		if rec.IsSidechain {
@@ -215,6 +237,19 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 		ts := parseTimestamp(rec.Timestamp)
 
 		switch rec.Type {
+		case "system":
+			if cur != nil && rec.Subtype == "turn_duration" {
+				if !ts.IsZero() && ts.After(cur.EndTime) {
+					cur.EndTime = ts
+				} else if rec.DurationMs > 0 && !cur.StartTime.IsZero() {
+					candidate := cur.StartTime.Add(time.Duration(rec.DurationMs) * time.Millisecond)
+					if candidate.After(cur.EndTime) {
+						cur.EndTime = candidate
+					}
+				}
+				cur.LastSourceLine = lineNo
+			}
+
 		case "user":
 			if rec.IsMeta || rec.Message == nil {
 				continue
@@ -225,11 +260,14 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 					if idx, ok := toolByCallID[tr.ToolUseID]; ok {
 						cur.ToolCalls[idx].Result = tr.Content
 						cur.ToolCalls[idx].IsError = tr.IsError
+						if tr.IsError && cur.ToolCalls[idx].ErrorMessage == "" {
+							cur.ToolCalls[idx].ErrorMessage = tr.Content
+						}
 						if !ts.IsZero() {
 							cur.ToolCalls[idx].EndTime = ts
 						}
 					}
-					history = append(history, ir.Message{
+					history = appendCappedHistory(history, ir.Message{
 						Role:       "tool",
 						ToolCallID: tr.ToolUseID,
 						Content:    tr.Content,
@@ -237,12 +275,13 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				}
 				if !ts.IsZero() {
 					cur.EndTime = ts
+					lastBoundaryTS = ts
 				}
 				cur.LastSourceLine = lineNo
 				continue
 			}
 
-			if strings.TrimSpace(text) == "" {
+			if strings.TrimSpace(text) == "" || isLocalCommandMessage(text) {
 				continue
 			}
 
@@ -269,10 +308,13 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				UserInput:      text,
 				LastSourceLine: lineNo,
 			}
-			history = append(history, ir.Message{Role: "user", Content: text})
+			if !ts.IsZero() {
+				lastBoundaryTS = ts
+			}
+			history = appendCappedHistory(history, ir.Message{Role: "user", Content: text})
 
 		case "assistant":
-			if rec.Message == nil {
+			if rec.Message == nil || rec.IsApiErrorMessage || rec.Message.Model == "<synthetic>" {
 				continue
 			}
 			if cur == nil {
@@ -293,6 +335,14 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 					EndTime:      ts,
 				}
 			}
+			if cur.ReasoningEffort == "" {
+				if eff := firstNonEmpty(rec.PerTurnEffort, rec.Effort); eff != "" {
+					cur.ReasoningEffort = eff
+				}
+			}
+			if rec.AttributionSkill != "" {
+				appendUnique(&cur.PromptSkills, rec.AttributionSkill)
+			}
 
 			text, thinking, toolUses := parseAssistantContent(rec.Message.Content)
 			msgID := rec.Message.ID
@@ -305,13 +355,20 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 
 			callIdx, exists := llmByMsgID[msgID]
 			if !exists {
+				startTS := ts
+				timingEst := false
+				if !lastBoundaryTS.IsZero() && (startTS.IsZero() || lastBoundaryTS.Before(startTS)) {
+					startTS = lastBoundaryTS
+					timingEst = true
+				}
 				cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
-					ID:        msgID,
-					Provider:  "anthropic",
-					Model:     rec.Message.Model,
-					StartTime: ts,
-					EndTime:   ts,
-					Input:     cloneMessages(history),
+					ID:              msgID,
+					Provider:        inferProvider(rec.Message.Model),
+					Model:           rec.Message.Model,
+					StartTime:       startTS,
+					EndTime:         ts,
+					TimingEstimated: timingEst,
+					Input:           cloneMessages(history),
 				})
 				callIdx = len(cur.LLMCalls) - 1
 				llmByMsgID[msgID] = callIdx
@@ -320,6 +377,7 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 			call := &cur.LLMCalls[callIdx]
 			if rec.Message.Model != "" {
 				call.Model = rec.Message.Model
+				call.Provider = inferProvider(rec.Message.Model)
 			}
 			if !ts.IsZero() {
 				if call.StartTime.IsZero() || ts.Before(call.StartTime) {
@@ -337,12 +395,17 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				// Anthropic usage.input_tokens is additive (excludes cache read/write).
 				// Convert to OTel GenAI inclusive semantics for TraceSlice.
 				inclusiveIn := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+				var reasoningTokens int64
+				if u.OutputTokensDetails != nil {
+					reasoningTokens = u.OutputTokensDetails.ThinkingTokens
+				}
 				call.Usage = ir.TokenUsage{
 					Input:      inclusiveIn,
 					Output:     u.OutputTokens,
 					Total:      inclusiveIn + u.OutputTokens,
 					CacheRead:  u.CacheReadInputTokens,
 					CacheWrite: u.CacheCreationInputTokens,
+					Reasoning:  reasoningTokens,
 				}
 			}
 
@@ -363,13 +426,21 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				}
 				outMsg.Reasoning += thinking
 			}
+			if msgToolSeen[msgID] == nil {
+				msgToolSeen[msgID] = map[string]bool{}
+			}
 			for _, tu := range toolUses {
-				outMsg.ToolCalls = append(outMsg.ToolCalls, ir.MessageToolCall{
-					ID:        tu.ID,
-					Name:      tu.Name,
-					Arguments: tu.Arguments,
-				})
-				if _, seen := toolByCallID[tu.ID]; !seen {
+				if tu.ID == "" || !msgToolSeen[msgID][tu.ID] {
+					if tu.ID != "" {
+						msgToolSeen[msgID][tu.ID] = true
+					}
+					outMsg.ToolCalls = append(outMsg.ToolCalls, ir.MessageToolCall{
+						ID:        tu.ID,
+						Name:      tu.Name,
+						Arguments: tu.Arguments,
+					})
+				}
+				if _, seen := toolByCallID[tu.ID]; tu.ID == "" || !seen {
 					skillName := ""
 					if tu.Name == "Skill" {
 						skillName = extractSkillName(tu.Arguments)
@@ -389,39 +460,49 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 			}
 
 			if !exists {
-				history = append(history, *outMsg)
+				history = appendCappedHistory(history, *outMsg)
 			} else if len(history) > 0 && history[len(history)-1].Role == "assistant" {
 				history[len(history)-1] = *outMsg
 			}
 
 			if !ts.IsZero() {
 				cur.EndTime = ts
+				lastBoundaryTS = ts
 			}
 			cur.LastSourceLine = lineNo
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan claude transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("scan claude transcript %s: %w", path, err)
 	}
 	flushTurn()
-	return turns, nil
+	return agent.ParseResult{
+		Turns:    turns,
+		Warnings: warnings,
+	}, nil
 }
 
 // --- JSONL schema types ---
 
 type claudeRecord struct {
-	Type           string         `json:"type"`
-	UUID           string         `json:"uuid"`
-	SessionID      string         `json:"sessionId"`
-	SessionIDSnake string         `json:"session_id"`
-	Timestamp      string         `json:"timestamp"`
-	CWD            string         `json:"cwd"`
-	GitBranch      string         `json:"gitBranch"`
-	Version        string         `json:"version"`
-	RequestID      string         `json:"requestId"`
-	IsMeta         bool           `json:"isMeta"`
-	IsSidechain    bool           `json:"isSidechain"`
-	Message        *claudeMessage `json:"message"`
+	Type              string         `json:"type"`
+	Subtype           string         `json:"subtype"`
+	UUID              string         `json:"uuid"`
+	SessionID         string         `json:"sessionId"`
+	SessionIDSnake    string         `json:"session_id"`
+	Timestamp         string         `json:"timestamp"`
+	CWD               string         `json:"cwd"`
+	GitBranch         string         `json:"gitBranch"`
+	Version           string         `json:"version"`
+	RequestID         string         `json:"requestId"`
+	Effort            string         `json:"effort"`
+	PerTurnEffort     string         `json:"perTurnEffort"`
+	AttributionSkill  string         `json:"attributionSkill"`
+	DurationMs        int64          `json:"durationMs"`
+	IsMeta            bool           `json:"isMeta"`
+	IsSidechain       bool           `json:"isSidechain"`
+	IsApiErrorMessage bool           `json:"isApiErrorMessage"`
+	Message           *claudeMessage `json:"message"`
 }
 
 type claudeMessage struct {
@@ -434,10 +515,15 @@ type claudeMessage struct {
 }
 
 type claudeUsage struct {
-	InputTokens              int64 `json:"input_tokens"`
-	OutputTokens             int64 `json:"output_tokens"`
-	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	InputTokens              int64                     `json:"input_tokens"`
+	OutputTokens             int64                     `json:"output_tokens"`
+	CacheReadInputTokens     int64                     `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64                     `json:"cache_creation_input_tokens"`
+	OutputTokensDetails      *claudeOutputTokenDetails `json:"output_tokens_details"`
+}
+
+type claudeOutputTokenDetails struct {
+	ThinkingTokens int64 `json:"thinking_tokens"`
 }
 
 type parsedToolResult struct {
@@ -605,6 +691,88 @@ func cloneMessages(in []ir.Message) []ir.Message {
 	out := make([]ir.Message, len(in))
 	copy(out, in)
 	return out
+}
+
+func appendCappedHistory(history []ir.Message, msg ir.Message) []ir.Message {
+	history = append(history, msg)
+	total := 0
+	for _, m := range history {
+		total += len(m.Content) + len(m.Reasoning)
+	}
+	for len(history) > 1 && total > maxHistoryChars {
+		total -= len(history[0].Content) + len(history[0].Reasoning)
+		history = history[1:]
+	}
+	return history
+}
+
+func isLocalCommandMessage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{
+		"<command-name>",
+		"<command-message>",
+		"<local-command-stdout>",
+		"<local-command-stderr>",
+		"<local-command-caveat>",
+	} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferProvider(model string) string {
+	m := strings.ToLower(model)
+	switch {
+	case m == "" || strings.Contains(m, "claude") || strings.Contains(m, "anthropic"):
+		return "anthropic"
+	case strings.Contains(m, "gpt") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
+		return "openai"
+	case strings.Contains(m, "gemini"):
+		return "google"
+	case strings.Contains(m, "deepseek"):
+		return "deepseek"
+	case strings.Contains(m, "glm"):
+		return "zhipu"
+	case strings.Contains(m, "qwen"):
+		return "alibaba"
+	case strings.Contains(m, "kimi") || strings.Contains(m, "moonshot"):
+		return "moonshot"
+	case strings.Contains(m, "minimax"):
+		return "minimax"
+	default:
+		return "anthropic"
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func appendUnique(dst *[]string, v string) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return
+	}
+	for _, existing := range *dst {
+		if existing == v {
+			return
+		}
+	}
+	*dst = append(*dst, v)
+}
+
+func quoteShellPath(p string) string {
+	if strings.ContainsAny(p, " \t'\"") {
+		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	}
+	return p
 }
 
 // --- settings.json helpers ---

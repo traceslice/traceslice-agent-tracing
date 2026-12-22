@@ -84,4 +84,57 @@ func TestParseTranscriptMergesStreamAndNormalizesUsage(t *testing.T) {
 	if len(turn.ToolCalls) != 1 || turn.ToolCalls[0].Name != "Bash" || turn.ToolCalls[0].Result != "main.go\ngo.mod" {
 		t.Fatalf("unexpected tool calls: %+v", turn.ToolCalls)
 	}
+	// First LLM call should reconstruct StartTime from preceding user message (10:00:00Z -> 10:00:02Z).
+	if !turn.LLMCalls[0].TimingEstimated || turn.LLMCalls[0].StartTime.Format("15:04:05") != "10:00:00" || turn.LLMCalls[0].EndTime.Format("15:04:05") != "10:00:02" {
+		t.Fatalf("expected estimated timing 10:00:00->10:00:02, got est=%v start=%v end=%v",
+			turn.LLMCalls[0].TimingEstimated, turn.LLMCalls[0].StartTime, turn.LLMCalls[0].EndTime)
+	}
+}
+
+func TestParseTranscriptFiltersLocalCommandsAndCapturesReasoningAndErrors(t *testing.T) {
+	transcript := strings.Join([]string{
+		`{"type":"user","uuid":"u-cmd","sessionId":"sess-cc-2","timestamp":"2026-12-21T10:00:00Z","message":{"role":"user","content":"<command-name>/clear</command-name>\n<command-message>clear</command-message>"}}`,
+		`{"type":"user","uuid":"u-out","sessionId":"sess-cc-2","timestamp":"2026-12-21T10:00:01Z","message":{"role":"user","content":"<local-command-stdout>Cleared</local-command-stdout>"}}`,
+		`{"type":"user","uuid":"u-real","sessionId":"sess-cc-2","timestamp":"2026-12-21T10:00:05Z","cwd":"/tmp/app","message":{"role":"user","content":"run build"}}`,
+		`{"type":"assistant","uuid":"a-syn","sessionId":"sess-cc-2","timestamp":"2026-12-21T10:00:06Z","message":{"id":"msg_syn","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"rate limited"}]}}`,
+		`{"type":"assistant","uuid":"a-1","sessionId":"sess-cc-2","timestamp":"2026-12-21T10:00:08Z","effort":"high","attributionSkill":"go-build","message":{"id":"msg_01","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"go build"}}],"stop_reason":"tool_use","usage":{"input_tokens":50,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":80,"output_tokens_details":{"thinking_tokens":35}}}}`,
+		`{"type":"user","uuid":"u-tr","sessionId":"sess-cc-2","timestamp":"2026-12-21T10:00:09Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"compile error: undefined foo","is_error":true}]}}`,
+		`{"type":"system","subtype":"turn_duration","durationMs":6000,"timestamp":"2026-12-21T10:00:11Z"}`,
+		`not-valid-json`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(p, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := New().ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: true})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions: %v", err)
+	}
+	if res.Warnings != 1 {
+		t.Fatalf("expected 1 parse warning for invalid json, got %d", res.Warnings)
+	}
+	if len(res.Turns) != 1 {
+		t.Fatalf("expected 1 real turn (local commands filtered), got %d", len(res.Turns))
+	}
+	turn := res.Turns[0]
+	if turn.UserInput != "run build" || turn.ReasoningEffort != "high" {
+		t.Fatalf("unexpected turn fields: %+v", turn)
+	}
+	if len(turn.PromptSkills) != 1 || turn.PromptSkills[0] != "go-build" {
+		t.Fatalf("expected attributionSkill=go-build, got %v", turn.PromptSkills)
+	}
+	if len(turn.LLMCalls) != 1 {
+		t.Fatalf("expected 1 LLM call (<synthetic> skipped), got %d", len(turn.LLMCalls))
+	}
+	if turn.LLMCalls[0].Usage.Reasoning != 35 {
+		t.Fatalf("expected reasoning tokens=35, got %d", turn.LLMCalls[0].Usage.Reasoning)
+	}
+	if len(turn.ToolCalls) != 1 || !turn.ToolCalls[0].IsError || turn.ToolCalls[0].ErrorMessage != "compile error: undefined foo" {
+		t.Fatalf("expected tool error message, got %+v", turn.ToolCalls)
+	}
+	if turn.EndTime.Format("15:04:05") != "10:00:11" {
+		t.Fatalf("expected EndTime refined by turn_duration to 10:00:11, got %v", turn.EndTime)
+	}
 }

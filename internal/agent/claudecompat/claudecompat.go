@@ -87,7 +87,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		hooksMap["enabled"] = true
 	}
 
-	cmd := fmt.Sprintf("%s %s", opts.BinaryPath, a.hookSubcommand())
+	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), a.hookSubcommand())
 	groups := decodeHookGroups(hooksMap["Stop"])
 	updated := false
 	for i := range groups {
@@ -151,7 +151,11 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 	} else {
 		hooksMap["Stop"] = kept
 	}
-	root["hooks"] = hooksMap
+	if len(hooksMap) == 0 {
+		delete(root, "hooks")
+	} else {
+		root["hooks"] = hooksMap
+	}
 	return writeJSONMap(path, root)
 }
 
@@ -224,6 +228,9 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".jsonl") {
 				return nil
 			}
+			if strings.Contains(p, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
+				return nil
+			}
 			if ev.SessionID == "" || strings.Contains(filepath.Base(p), ev.SessionID) {
 				candidates = append(candidates, p)
 			}
@@ -246,20 +253,29 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 
 // ParseTranscript parses a Claude-compatible session JSONL file and stamps AgentName/Name for this agent.
 func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
-	turns, err := claudecode.New().ParseTranscript(path)
+	res, err := a.ParseTranscriptWithOptions(path, agent.ParseOptions{IncludeUnfinalized: true})
 	if err != nil {
 		return nil, err
 	}
-	for i := range turns {
-		turns[i].AgentName = a.spec.AgentName
-		turns[i].Name = a.spec.AgentName + ".turn"
-		for j := range turns[i].LLMCalls {
-			if p := inferProvider(turns[i].LLMCalls[j].Model); p != "" {
-				turns[i].LLMCalls[j].Provider = p
+	return res.Turns, nil
+}
+
+// ParseTranscriptWithOptions parses a Claude-compatible session JSONL file with diagnostic logging.
+func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
+	res, err := claudecode.New().ParseTranscriptWithOptions(path, opts)
+	if err != nil {
+		return agent.ParseResult{}, err
+	}
+	for i := range res.Turns {
+		res.Turns[i].AgentName = a.spec.AgentName
+		res.Turns[i].Name = a.spec.AgentName + ".turn"
+		for j := range res.Turns[i].LLMCalls {
+			if p := inferProvider(res.Turns[i].LLMCalls[j].Model); p != "" {
+				res.Turns[i].LLMCalls[j].Provider = p
 			}
 		}
 	}
-	return turns, nil
+	return res, nil
 }
 
 func inferProvider(model string) string {
@@ -279,9 +295,22 @@ func inferProvider(model string) string {
 		return "tencent"
 	case strings.Contains(m, "gemini"):
 		return "google"
+	case strings.Contains(m, "kimi") || strings.Contains(m, "moonshot"):
+		return "moonshot"
+	case strings.Contains(m, "minimax"):
+		return "minimax"
+	case strings.Contains(m, "doubao") || strings.Contains(m, "seed"):
+		return "bytedance"
 	default:
 		return ""
 	}
+}
+
+func quoteShellPath(p string) string {
+	if strings.ContainsAny(p, " \t'\"") {
+		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	}
+	return p
 }
 
 type hookCommand struct {

@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	AgentName      = "antigravity"
-	hookSubcommand = "hook antigravity"
-	hookGroupKey   = "traceslice-agent-tracing"
+	AgentName       = "antigravity"
+	hookSubcommand  = "hook antigravity"
+	hookGroupKey    = "traceslice-agent-tracing"
+	maxHistoryChars = 128 * 1024
 )
 
 // Adapter implements agent.TranscriptAdapter for Google Antigravity (App / CLI).
@@ -57,7 +58,7 @@ func (a *Adapter) hooksPath(opts agent.InstallOptions) (string, error) {
 	return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
 }
 
-// Install registers PostInvocation and Stop command hooks in ~/.gemini/config/hooks.json
+// Install registers a Stop command hook in ~/.gemini/config/hooks.json
 // (or <project>/.agents/hooks.json) while preserving all other hook definitions.
 func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error) {
 	path, err := a.hooksPath(opts)
@@ -73,17 +74,12 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		return agent.InstallResult{}, err
 	}
 
-	cmd := fmt.Sprintf("%s %s", opts.BinaryPath, hookSubcommand)
+	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
 	entry := map[string]any{
-		"PostInvocation": []map[string]any{{
-			"type":    "command",
-			"command": cmd,
-			"timeout": 5,
-		}},
 		"Stop": []map[string]any{{
 			"type":    "command",
 			"command": cmd,
-			"timeout": 5,
+			"timeout": 15,
 		}},
 	}
 	root[hookGroupKey] = entry
@@ -94,7 +90,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	return agent.InstallResult{
 		ConfigPath: path,
 		Notes: []string{
-			"Registered PostInvocation & Stop hooks in " + path,
+			"Registered Stop hook in " + path,
 			"You can also backfill any recent conversation immediately via: traceslice-agent-tracing sync antigravity",
 		},
 	}, nil
@@ -125,46 +121,73 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 		return agent.CheckResult{ConfigPath: path, Detail: err.Error()}
 	}
 	if _, ok := root[hookGroupKey]; !ok {
-		return agent.CheckResult{ConfigPath: path, Detail: "PostInvocation/Stop hooks not registered"}
+		return agent.CheckResult{ConfigPath: path, Detail: "Stop hook not registered"}
 	}
-	return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "PostInvocation/Stop hooks registered"}
+	return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Stop hook registered"}
 }
 
-// ParseHookStdin decodes Antigravity hook stdin JSON payload.
+// HookStdout returns an empty JSON object so Antigravity's strict protojson Stop hook parser succeeds cleanly.
+func (a *Adapter) HookStdout() string {
+	return "{}\n"
+}
+
+// ShouldExportHookEvent ensures only Stop (or unspecified) hook events trigger export.
+func (a *Adapter) ShouldExportHookEvent(ev agent.HookEvent) bool {
+	return ev.EventName == "" || ev.EventName == "Stop"
+}
+
+// ParseHookStdin decodes Antigravity hook stdin JSON payload (protojson camelCase with snake_case fallbacks).
 func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return agent.HookEvent{}, nil
 	}
 	var raw struct {
-		ConversationID string `json:"conversation_id"`
-		SessionID      string `json:"session_id"`
-		TranscriptPath string `json:"transcript_path"`
-		CWD            string `json:"cwd"`
-		Event          string `json:"event"`
-		HookEventName  string `json:"hook_event_name"`
+		// Official Antigravity protojson camelCase fields
+		ConversationIDCamel string   `json:"conversationId"`
+		TranscriptPathCamel string   `json:"transcriptPath"`
+		HookEventNameCamel  string   `json:"hookEventName"`
+		WorkspacePathsCamel []string `json:"workspacePaths"`
+		// Snake_case fallbacks
+		ConversationID string   `json:"conversation_id"`
+		SessionID      string   `json:"session_id"`
+		TranscriptPath string   `json:"transcript_path"`
+		CWD            string   `json:"cwd"`
+		WorkspacePaths []string `json:"workspace_paths"`
+		Event          string   `json:"event"`
+		HookEventName  string   `json:"hook_event_name"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return agent.HookEvent{}, fmt.Errorf("parse antigravity hook stdin: %w", err)
 	}
-	sid := raw.ConversationID
-	if sid == "" {
-		sid = raw.SessionID
-	}
-	evName := raw.Event
-	if evName == "" {
-		evName = raw.HookEventName
+	sid := firstNonEmpty(raw.ConversationIDCamel, raw.ConversationID, raw.SessionID)
+	tp := firstNonEmpty(raw.TranscriptPathCamel, raw.TranscriptPath)
+	evName := firstNonEmpty(raw.HookEventNameCamel, raw.Event, raw.HookEventName)
+	cwd := strings.TrimSpace(raw.CWD)
+	if cwd == "" {
+		if len(raw.WorkspacePathsCamel) > 0 {
+			cwd = raw.WorkspacePathsCamel[0]
+		} else if len(raw.WorkspacePaths) > 0 {
+			cwd = raw.WorkspacePaths[0]
+		}
 	}
 	return agent.HookEvent{
 		SessionID:      sid,
-		TranscriptPath: raw.TranscriptPath,
-		CWD:            raw.CWD,
+		TranscriptPath: tp,
+		CWD:            cwd,
 		EventName:      evName,
 	}, nil
 }
 
-// ResolveTranscript locates transcript_full.jsonl under ~/.gemini/antigravity/brain/<id>/.system_generated/logs/.
+// ResolveTranscript locates transcript_full.jsonl under ~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/.
 func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 	if ev.TranscriptPath != "" {
+		// Antigravity hook stdin may pass compact transcript.jsonl; prefer sibling transcript_full.jsonl if present.
+		if filepath.Base(ev.TranscriptPath) == "transcript.jsonl" {
+			full := filepath.Join(filepath.Dir(ev.TranscriptPath), "transcript_full.jsonl")
+			if _, err := os.Stat(full); err == nil {
+				return full, nil
+			}
+		}
 		if _, err := os.Stat(ev.TranscriptPath); err == nil {
 			return ev.TranscriptPath, nil
 		}
@@ -177,6 +200,7 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 	roots := []string{
 		filepath.Join(home, ".gemini", "antigravity", "brain"),
 		filepath.Join(home, ".gemini", "antigravity-cli", "brain"),
+		filepath.Join(home, ".gemini", "antigravity-ide", "brain"),
 	}
 
 	if ev.SessionID != "" {
@@ -196,6 +220,12 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 		candidates = append(candidates, matches...)
 	}
 	if len(candidates) == 0 {
+		for _, r := range roots {
+			matches, _ := filepath.Glob(filepath.Join(r, "*", ".system_generated", "logs", "transcript.jsonl"))
+			candidates = append(candidates, matches...)
+		}
+	}
+	if len(candidates) == 0 {
 		return "", fmt.Errorf("no antigravity transcript_full.jsonl found for conversation %q", ev.SessionID)
 	}
 	sort.Slice(candidates, func(i, j int) bool {
@@ -211,9 +241,18 @@ func (a *Adapter) ResolveTranscript(ev agent.HookEvent) (string, error) {
 
 // ParseTranscript parses Antigravity's transcript_full.jsonl into normalized IR turns.
 func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
+	res, err := a.ParseTranscriptWithOptions(path, agent.ParseOptions{IncludeUnfinalized: true})
+	if err != nil {
+		return nil, err
+	}
+	return res.Turns, nil
+}
+
+// ParseTranscriptWithOptions parses Antigravity's transcript_full.jsonl with diagnostic logging.
+func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOptions) (agent.ParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open antigravity transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("open antigravity transcript %s: %w", path, err)
 	}
 	defer f.Close()
 
@@ -226,7 +265,15 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 		history         []ir.Message
 		pendingToolIdxs []int // FIFO queue of ToolCalls awaiting GENERIC results
 		lineNo          int
+		warnings        int
 	)
+
+	warn := func(msg string, args ...any) {
+		warnings++
+		if opts.Logger != nil {
+			opts.Logger.Warn(msg, args...)
+		}
+	}
 
 	flushTurn := func() {
 		if cur == nil {
@@ -252,13 +299,14 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 
 		var rec agRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			warn("antigravity: skipping malformed JSONL line", "file", filepath.Base(path), "line", lineNo, "err", err)
 			continue
 		}
 		ts := parseTimestamp(rec.CreatedAt)
 
 		switch rec.Type {
 		case "USER_INPUT":
-			text := strings.TrimSpace(rec.Content)
+			text := stripUserRequestWrapper(rec.Content)
 			if text == "" {
 				continue
 			}
@@ -278,7 +326,7 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				UserInput:      text,
 				LastSourceLine: lineNo,
 			}
-			history = append(history, ir.Message{Role: "user", Content: text})
+			history = appendCappedHistory(history, ir.Message{Role: "user", Content: text})
 
 		case "PLANNER_RESPONSE":
 			if cur == nil {
@@ -324,10 +372,13 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				pendingToolIdxs = append(pendingToolIdxs, len(cur.ToolCalls)-1)
 			}
 
+			// In Antigravity transcripts, input_tokens is additive (non-cached input tokens only).
+			// Convert to OTel GenAI inclusive semantics so Input >= CacheRead.
+			inclusiveIn := rec.InputTokens + rec.CacheReadTokens
 			usage := ir.TokenUsage{
-				Input:     rec.InputTokens,
+				Input:     inclusiveIn,
 				Output:    rec.OutputTokens,
-				Total:     rec.InputTokens + rec.OutputTokens,
+				Total:     inclusiveIn + rec.OutputTokens,
 				CacheRead: rec.CacheReadTokens,
 			}
 
@@ -342,12 +393,12 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 				Usage:        usage,
 				FinishReason: finishReason,
 			})
-			history = append(history, outMsg)
+			history = appendCappedHistory(history, outMsg)
 
 			if strings.TrimSpace(rec.Content) != "" {
 				cur.FinalOutput = rec.Content
 			}
-			if !ts.IsZero() {
+			if !ts.IsZero() && ts.After(cur.EndTime) {
 				cur.EndTime = ts
 			}
 			cur.LastSourceLine = lineNo
@@ -356,34 +407,63 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 			if cur == nil {
 				continue
 			}
+			genStart, genEnd, body := parseGenericContent(rec.Content)
+			if genStart.IsZero() {
+				genStart = ts
+			}
+			if genEnd.IsZero() {
+				genEnd = genStart
+			}
+
+			// Backfill the preceding PLANNER_RESPONSE end time if it was still a point timestamp.
+			if len(cur.LLMCalls) > 0 && !genStart.IsZero() {
+				lastLLM := &cur.LLMCalls[len(cur.LLMCalls)-1]
+				if !lastLLM.StartTime.IsZero() && lastLLM.EndTime.Equal(lastLLM.StartTime) && genStart.After(lastLLM.StartTime) {
+					lastLLM.EndTime = genStart
+					lastLLM.TimingEstimated = true
+				}
+			}
+
 			isErr := rec.ExitCode != nil && *rec.ExitCode != 0
+			if !isErr {
+				isErr = hasNonZeroCommandExit(body)
+			}
 			var callID string
 			if len(pendingToolIdxs) > 0 {
 				idx := pendingToolIdxs[0]
 				pendingToolIdxs = pendingToolIdxs[1:]
-				cur.ToolCalls[idx].Result = rec.Content
+				cur.ToolCalls[idx].Result = body
 				cur.ToolCalls[idx].IsError = isErr
-				if !ts.IsZero() {
-					cur.ToolCalls[idx].EndTime = ts
+				if isErr {
+					cur.ToolCalls[idx].ErrorMessage = firstLine(body)
+				}
+				if !genStart.IsZero() {
+					cur.ToolCalls[idx].StartTime = genStart
+				}
+				if !genEnd.IsZero() {
+					cur.ToolCalls[idx].EndTime = genEnd
 				}
 				callID = cur.ToolCalls[idx].CallID
 			}
-			history = append(history, ir.Message{
+			history = appendCappedHistory(history, ir.Message{
 				Role:       "tool",
 				ToolCallID: callID,
-				Content:    rec.Content,
+				Content:    body,
 			})
-			if !ts.IsZero() {
-				cur.EndTime = ts
+			if !genEnd.IsZero() && genEnd.After(cur.EndTime) {
+				cur.EndTime = genEnd
 			}
 			cur.LastSourceLine = lineNo
 
 		case "ERROR_MESSAGE":
-			if cur != nil && len(pendingToolIdxs) > 0 {
+			// SYSTEM ERROR_MESSAGE records (e.g. transient API retry errors) do not correspond
+			// to a tool call result; only pop pendingToolIdxs for non-SYSTEM tool errors.
+			if cur != nil && rec.Source != "SYSTEM" && len(pendingToolIdxs) > 0 {
 				idx := pendingToolIdxs[0]
 				pendingToolIdxs = pendingToolIdxs[1:]
 				cur.ToolCalls[idx].Result = rec.Error
 				cur.ToolCalls[idx].IsError = true
+				cur.ToolCalls[idx].ErrorMessage = rec.Error
 				if !ts.IsZero() {
 					cur.ToolCalls[idx].EndTime = ts
 				}
@@ -391,14 +471,18 @@ func (a *Adapter) ParseTranscript(path string) ([]ir.Turn, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan antigravity transcript %s: %w", path, err)
+		return agent.ParseResult{}, fmt.Errorf("scan antigravity transcript %s: %w", path, err)
 	}
 	flushTurn()
-	return turns, nil
+	return agent.ParseResult{
+		Turns:    turns,
+		Warnings: warnings,
+	}, nil
 }
 
 type agRecord struct {
 	Type            string       `json:"type"`
+	Source          string       `json:"source"`
 	StepIndex       int          `json:"step_index"`
 	CreatedAt       string       `json:"created_at"`
 	Content         string       `json:"content"`
@@ -464,6 +548,87 @@ func cloneMessages(in []ir.Message) []ir.Message {
 	out := make([]ir.Message, len(in))
 	copy(out, in)
 	return out
+}
+
+func appendCappedHistory(history []ir.Message, msg ir.Message) []ir.Message {
+	history = append(history, msg)
+	total := 0
+	for _, m := range history {
+		total += len(m.Content) + len(m.Reasoning)
+	}
+	for len(history) > 1 && total > maxHistoryChars {
+		total -= len(history[0].Content) + len(history[0].Reasoning)
+		history = history[1:]
+	}
+	return history
+}
+
+func stripUserRequestWrapper(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "<USER_REQUEST>") {
+		s = strings.TrimPrefix(s, "<USER_REQUEST>")
+		if idx := strings.LastIndex(s, "</USER_REQUEST>"); idx >= 0 {
+			s = s[:idx]
+		}
+		s = strings.TrimSpace(s)
+	}
+	return s
+}
+
+func parseGenericContent(content string) (time.Time, time.Time, string) {
+	var createdAt, completedAt time.Time
+	rest := content
+	if strings.HasPrefix(rest, "Created At: ") {
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			createdAt = parseTimestamp(strings.TrimSpace(rest[len("Created At: "):nl]))
+			rest = rest[nl+1:]
+		}
+	}
+	if strings.HasPrefix(rest, "Completed At: ") {
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			completedAt = parseTimestamp(strings.TrimSpace(rest[len("Completed At: "):nl]))
+			rest = rest[nl+1:]
+		}
+	}
+	return createdAt, completedAt, rest
+}
+
+func hasNonZeroCommandExit(body string) bool {
+	const prefix = "Command exited with code "
+	if !strings.HasPrefix(body, prefix) {
+		return false
+	}
+	rest := body[len(prefix):]
+	dot := strings.IndexAny(rest, ".\n\r ")
+	if dot <= 0 {
+		return false
+	}
+	code := rest[:dot]
+	return code != "0"
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		return strings.TrimSpace(s[:nl])
+	}
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func quoteShellPath(p string) string {
+	if strings.ContainsAny(p, " \t'\"") {
+		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	}
+	return p
 }
 
 func readJSONMap(path string) (map[string]any, error) {
