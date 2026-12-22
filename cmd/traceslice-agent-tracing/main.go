@@ -24,11 +24,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/otlp"
 	"github.com/traceslice/traceslice-agent-tracing/internal/state"
-)
-
-var (
-	version = "0.1.0-dev"
-	commit  = "none"
+	"github.com/traceslice/traceslice-agent-tracing/internal/version"
 )
 
 func main() {
@@ -68,7 +64,7 @@ func main() {
 	case "doctor":
 		err = runDoctor(reg)
 	case "version", "-v", "--version":
-		fmt.Printf("traceslice-agent-tracing %s (commit %s)\n", version, commit)
+		fmt.Println(version.Format())
 		return
 	case "help", "-h", "--help":
 		printUsage(reg)

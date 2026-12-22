@@ -89,7 +89,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		hooksMap["enabled"] = true
 	}
 
-	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), a.hookSubcommand())
+	cmd := agent.FormatShellCommand(opts.BinaryPath, "hook", a.spec.AgentName)
 	groups, _ := hooksMap["Stop"].([]any)
 	updated := false
 	newGroups := make([]any, 0, len(groups)+1)
@@ -113,7 +113,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, a.hookSubcommand()) {
+			if agent.MatchesHookCommand(existingCmd, a.hookSubcommand()) {
 				matchedInGroup = true
 				if !updated {
 					hookMap["type"] = "command"
@@ -203,7 +203,7 @@ func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, a.hookSubcommand()) {
+			if agent.MatchesHookCommand(existingCmd, a.hookSubcommand()) {
 				removedInGroup = true
 				removedAny = true
 				continue
@@ -262,7 +262,7 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, a.hookSubcommand()) {
+			if agent.MatchesHookCommand(existingCmd, a.hookSubcommand()) {
 				return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Stop hook registered"}
 			}
 		}
@@ -399,13 +399,6 @@ func inferProvider(model string) string {
 	}
 }
 
-func quoteShellPath(p string) string {
-	if strings.ContainsAny(p, " \t'\"") {
-		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-	}
-	return p
-}
-
 func readJSONMap(path string) (map[string]any, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -439,5 +432,9 @@ func writeJSONMap(path string, m map[string]any) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

@@ -17,6 +17,110 @@ Modern CLI and desktop AI agents maintain rich multi-turn sessions, tool calls, 
 - **Fail-open & non-blocking** — hooks run fast and exit cleanly on network errors so they never interrupt your terminal workflow.
 - **Deduplication & incremental cursors** — tracks exported turns per session locally to prevent duplicate spans on resume and stay within ingest time windows.
 
+## Supported Platforms
+
+| OS | Architectures | Archive Format |
+| --- | --- | --- |
+| **macOS** (`darwin`) | `arm64` (Apple Silicon), `amd64` (Intel) | `.tar.gz` |
+| **Linux** (`linux`) | `arm64`, `amd64` | `.tar.gz` |
+| **Windows** (`windows`) | `amd64` *(ARM64 not yet built)* | `.zip` |
+
+No Go toolchain or external runtime is required to install or run the CLI.
+
+## Installation
+
+Installation and agent connection are separate steps: the install script only installs the CLI binary (it does not register hooks or prompt for API keys).
+
+### One-Line Install
+
+**macOS / Linux:**
+
+```sh
+curl -fsSL https://traceslice.com/install.sh | sh
+```
+
+**Windows (PowerShell 5.1 / 7+):**
+
+```powershell
+irm https://traceslice.com/install.ps1 | iex
+```
+
+Verify the installation:
+
+```sh
+traceslice-agent-tracing --version
+```
+
+### Pin a Specific Version
+
+**macOS / Linux:**
+
+```sh
+curl -fsSL https://traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:TRACESLICE_VERSION = "v0.1.0"
+irm https://traceslice.com/install.ps1 | iex
+```
+
+### Custom Install Directory
+
+By default, macOS / Linux installs to `$HOME/.local/bin` (no `sudo` required) and Windows installs to `%LOCALAPPDATA%\TraceSlice\bin\` (no Administrator privileges required).
+
+**macOS / Linux:**
+
+```sh
+curl -fsSL https://traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice\bin"
+irm https://traceslice.com/install.ps1 | iex
+```
+
+### Manual Installation from GitHub Releases
+
+1. Download the archive for your platform and `checksums.txt` from [GitHub Releases](https://github.com/traceslice/traceslice-agent-tracing/releases).
+2. Verify the SHA256 checksum:
+   ```sh
+   # macOS
+   shasum -a 256 -c checksums.txt --ignore-missing
+   # Linux
+   sha256sum -c checksums.txt --ignore-missing
+   ```
+3. Extract the binary (`traceslice-agent-tracing` or `traceslice-agent-tracing.exe`) into a directory on your `PATH`.
+
+### Upgrading
+
+Re-run the one-line installer to upgrade to the latest release. As long as the install directory stays the same, all previously registered agent hooks continue to work without re-running `connect`.
+
+### Uninstalling
+
+1. Remove registered hooks for each connected agent:
+   ```sh
+   traceslice-agent-tracing disconnect codex
+   traceslice-agent-tracing disconnect claude-code
+   # Repeat for any other connected agents
+   ```
+2. Remove the CLI binary:
+   - **macOS / Linux:** `rm -f "$HOME/.local/bin/traceslice-agent-tracing"`
+   - **Windows (PowerShell):** `Remove-Item "$env:LOCALAPPDATA\TraceSlice" -Recurse -Force`
+3. *(Optional)* Remove local configuration, state cursors, and logs:
+   - **macOS / Linux:** `rm -rf "$HOME/.traceslice"`
+   - **Windows (PowerShell):** `Remove-Item "$HOME\.traceslice" -Recurse -Force`
+
+### PATH Troubleshooting
+
+- **macOS / Linux (`command not found`)**: Add `$HOME/.local/bin` to your shell profile:
+  - Zsh (`~/.zshrc`): `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
+  - Bash (`~/.bashrc`): `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc`
+- **Windows**: The installer updates both your User `PATH` and the current PowerShell session. If another terminal window does not recognize `traceslice-agent-tracing`, open a new terminal window.
+
 ## Supported & Planned Agents
 
 | Status | Agent | Collection Mode |
@@ -30,6 +134,11 @@ Modern CLI and desktop AI agents maintain rich multi-turn sessions, tool calls, 
 | Supported | **Qoder CN** (`qoder-cn`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **ZCode** (`zcode`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Planned | **Enterprise HTTP Hook agents** (e.g., QwenWork / Qoder HTTP hooks) | Webhook receiver → OTLP bridge |
+
+### Agent-Specific Runtime Notes
+
+- **DeepSeek Harness (`dsh`)**: Uses native OTel plugin mode rather than a shell hook. `connect dsh` writes `cordis.patch.yml` and runs `dsh plugin --profile <p> add @loongsuite/dsh-plugin` if the `dsh` CLI is available on `PATH`.
+- **Grok Build (`grok-build`)**: Core transcript and hook-buffer collection has zero external dependencies. If `sqlite3` is available on `PATH`, the collector additionally enriches turns with model/timing/token metadata from Cursor/Grok Build's local `state.vscdb` (strictly fail-open when `sqlite3` is absent).
 
 ## Quick Start
 

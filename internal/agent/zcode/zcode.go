@@ -743,7 +743,7 @@ type zcodeTokenUsage struct {
 
 func isOurHookMap(h map[string]any) bool {
 	cmd, _ := h["command"].(string)
-	if strings.Contains(cmd, "traceslice-agent-tracing") {
+	if strings.Contains(strings.ToLower(cmd), "traceslice-agent-tracing") {
 		if args, ok := h["args"].([]any); ok && len(args) >= 2 {
 			a0, _ := args[0].(string)
 			a1, _ := args[1].(string)
@@ -751,7 +751,7 @@ func isOurHookMap(h map[string]any) bool {
 				return true
 			}
 		}
-		if strings.Contains(cmd, "hook "+AgentName) {
+		if agent.MatchesHookCommand(cmd, "hook "+AgentName) {
 			return true
 		}
 	}

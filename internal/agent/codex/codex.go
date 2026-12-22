@@ -76,7 +76,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	}
 
 	hooksPath := filepath.Join(dir, "hooks.json")
-	cmd := fmt.Sprintf("%s %s", opts.BinaryPath, hookSubcommand)
+	cmd := agent.FormatShellCommand(opts.BinaryPath, "hook", AgentName)
 	if err := upsertStopHook(hooksPath, cmd); err != nil {
 		return agent.InstallResult{}, err
 	}
@@ -1651,7 +1651,7 @@ func upsertStopHook(hooksPath, cmd string) error {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, hookSubcommand) {
+			if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 				matchedInGroup = true
 				if !updated {
 					hookMap["type"] = "command"
@@ -1726,7 +1726,7 @@ func removeStopHook(hooksPath string) error {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, hookSubcommand) {
+			if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 				removedInGroup = true
 				removedAny = true
 				continue
@@ -1776,7 +1776,7 @@ func hasStopHook(hooksPath string) (bool, error) {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, hookSubcommand) {
+			if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 				return true, nil
 			}
 		}
@@ -1876,5 +1876,9 @@ func atomicWrite(path string, data []byte, perm os.FileMode) error {
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

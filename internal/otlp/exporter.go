@@ -22,6 +22,7 @@ import (
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
+	"github.com/traceslice/traceslice-agent-tracing/internal/version"
 )
 
 const (
@@ -30,8 +31,7 @@ const (
 	MaxPastWriteDelay   = 23*time.Hour + 50*time.Minute
 	MaxFutureWriteDelay = 4 * time.Minute
 
-	scopeName    = "github.com/traceslice/traceslice-agent-tracing"
-	scopeVersion = "0.1.0"
+	scopeName = "github.com/traceslice/traceslice-agent-tracing"
 )
 
 // Exporter converts IR turns to OTLP protobuf traces and sends them over HTTP with gzip + Bearer auth.
@@ -134,7 +134,7 @@ func (e *Exporter) BuildRequest(turns []ir.Turn) (*collectortracepb.ExportTraceS
 				ScopeSpans: []*tracepb.ScopeSpans{{
 					Scope: &commonpb.InstrumentationScope{
 						Name:    scopeName,
-						Version: scopeVersion,
+						Version: version.Short(),
 					},
 				}},
 			}
@@ -479,7 +479,7 @@ func (e *Exporter) send(ctx context.Context, payload *collectortracepb.ExportTra
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("Authorization", "Bearer "+e.apiKey)
-	req.Header.Set("User-Agent", "traceslice-agent-tracing/"+scopeVersion)
+	req.Header.Set("User-Agent", "traceslice-agent-tracing/"+version.Short())
 
 	resp, err := e.client.Do(req)
 	if err != nil {

@@ -1,9 +1,11 @@
-# Local design and working docs (not tracked in git)
-docs/
+# Local design and working docs (not tracked in git; keep release guide tracked)
+docs/*
+!docs/release.md
 
 # Binaries and build outputs
 /bin/
 /dist/
+/traceslice-agent-tracing
 *.exe
 *.exe~
 *.dll

@@ -104,7 +104,7 @@ func (a *Adapter) bufferDir() (string, error) {
 }
 
 func isOurHookCommand(cmd string) bool {
-	return strings.Contains(cmd, hookSubcommand) || strings.Contains(cmd, legacyHookSubcommand)
+	return agent.MatchesHookCommand(cmd, hookSubcommand, legacyHookSubcommand)
 }
 
 // Install registers Grok Build v1 lifecycle hooks in ~/.cursor/hooks.json (or <project>/.cursor/hooks.json)
@@ -130,7 +130,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		hooksMap = map[string]any{}
 	}
 
-	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
+	cmd := agent.FormatShellCommand(opts.BinaryPath, "hook", AgentName)
 	for _, evName := range grokBuildHookEvents {
 		entries, _ := hooksMap[evName].([]any)
 		updated := false
@@ -242,7 +242,7 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 			continue
 		}
 		existingCmd, _ := entryMap["command"].(string)
-		if strings.Contains(existingCmd, hookSubcommand) {
+		if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 			return agent.CheckResult{Installed: true, ConfigPath: path, Detail: "Grok Build lifecycle hooks registered"}
 		}
 	}
@@ -1539,13 +1539,6 @@ func nonEmpty(vals ...string) []string {
 	return out
 }
 
-func quoteShellPath(p string) string {
-	if strings.ContainsAny(p, " \t'\"") {
-		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-	}
-	return p
-}
-
 func readJSONMap(path string) (map[string]any, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1579,5 +1572,9 @@ func writeJSONMap(path string, m map[string]any) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

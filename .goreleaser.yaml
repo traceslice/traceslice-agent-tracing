@@ -1,0 +1,60 @@
+version: 2
+
+project_name: traceslice-agent-tracing
+
+builds:
+  - id: traceslice-agent-tracing
+    main: ./cmd/traceslice-agent-tracing
+    binary: traceslice-agent-tracing
+    env:
+      - CGO_ENABLED=0
+    targets:
+      - darwin_arm64
+      - darwin_amd64
+      - linux_arm64
+      - linux_amd64
+      - windows_amd64
+    flags:
+      - -trimpath
+    ldflags:
+      - >-
+        -s -w
+        -X github.com/traceslice/traceslice-agent-tracing/internal/version.Version={{.Version}}
+        -X github.com/traceslice/traceslice-agent-tracing/internal/version.Commit={{.ShortCommit}}
+        -X github.com/traceslice/traceslice-agent-tracing/internal/version.Date={{.Date}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - README.zh-CN.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+
+release:
+  github:
+    owner: traceslice
+    name: traceslice-agent-tracing

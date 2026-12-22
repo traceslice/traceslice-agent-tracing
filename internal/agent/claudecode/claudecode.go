@@ -62,7 +62,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		return agent.InstallResult{}, fmt.Errorf("create claude dir: %w", err)
 	}
 
-	cmd := fmt.Sprintf("%s %s", quoteShellPath(opts.BinaryPath), hookSubcommand)
+	cmd := agent.FormatShellCommand(opts.BinaryPath, "hook", AgentName)
 	if err := upsertStopHook(path, cmd); err != nil {
 		return agent.InstallResult{}, err
 	}
@@ -926,13 +926,6 @@ func appendUnique(dst *[]string, v string) {
 	*dst = append(*dst, v)
 }
 
-func quoteShellPath(p string) string {
-	if strings.ContainsAny(p, " \t'\"") {
-		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-	}
-	return p
-}
-
 // --- settings.json helpers ---
 
 func readJSONMap(path string) (map[string]any, error) {
@@ -968,7 +961,11 @@ func writeJSONMap(path string, m map[string]any) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func upsertStopHook(settingsPath, cmd string) error {
@@ -1004,7 +1001,7 @@ func upsertStopHook(settingsPath, cmd string) error {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, hookSubcommand) {
+			if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 				matchedInGroup = true
 				if !updated {
 					hookMap["type"] = "command"
@@ -1079,7 +1076,7 @@ func removeStopHook(settingsPath string) error {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, hookSubcommand) {
+			if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 				removedInGroup = true
 				removedAny = true
 				continue
@@ -1133,7 +1130,7 @@ func hasStopHook(settingsPath string) (bool, error) {
 				continue
 			}
 			existingCmd, _ := hookMap["command"].(string)
-			if strings.Contains(existingCmd, hookSubcommand) {
+			if agent.MatchesHookCommand(existingCmd, hookSubcommand) {
 				return true, nil
 			}
 		}

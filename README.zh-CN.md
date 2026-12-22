@@ -17,6 +17,110 @@
 - **严格 Fail-open、非阻塞**：Hook 短超时执行，网络异常时静默记录本地日志并正常退出，绝不卡住终端交互。
 - **本地游标与去重**：按会话记录已上报的 Turn 偏移，支持会话恢复（resume）不重复上报，同时避免超出写入时间窗。
 
+## 支持的操作系统与架构
+
+| 操作系统 | CPU 架构 | 安装包格式 |
+| --- | --- | --- |
+| **macOS**（`darwin`） | `arm64`（Apple Silicon）、`amd64`（Intel） | `.tar.gz` |
+| **Linux**（`linux`） | `arm64`、`amd64` | `.tar.gz` |
+| **Windows**（`windows`） | `amd64` *（暂不提供 ARM64 构建）* | `.zip` |
+
+无需预装 Go、GoReleaser 等任何开发工具。
+
+## 安装指南
+
+安装与接入是两个独立步骤：安装脚本仅负责下载、校验并安装 CLI，不会自动注册 Hook，也不要求输入 API Key。
+
+### 一键安装
+
+**macOS / Linux：**
+
+```sh
+curl -fsSL https://traceslice.com/install.sh | sh
+```
+
+**Windows（PowerShell 5.1 / 7+）：**
+
+```powershell
+irm https://traceslice.com/install.ps1 | iex
+```
+
+安装完成后验证版本：
+
+```sh
+traceslice-agent-tracing --version
+```
+
+### 指定版本安装
+
+**macOS / Linux：**
+
+```sh
+curl -fsSL https://traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+$env:TRACESLICE_VERSION = "v0.1.0"
+irm https://traceslice.com/install.ps1 | iex
+```
+
+### 自定义安装目录
+
+默认安装路径：macOS / Linux 为 `$HOME/.local/bin`（无需 `sudo`），Windows 为 `%LOCALAPPDATA%\TraceSlice\bin\`（用户级 PATH，无需管理员权限）。
+
+**macOS / Linux：**
+
+```sh
+curl -fsSL https://traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+$env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice\bin"
+irm https://traceslice.com/install.ps1 | iex
+```
+
+### 从 GitHub Releases 手动下载安装
+
+1. 前往 [GitHub Releases](https://github.com/traceslice/traceslice-agent-tracing/releases) 下载对应平台的压缩包与 `checksums.txt`。
+2. 校验 SHA256：
+   ```sh
+   # macOS
+   shasum -a 256 -c checksums.txt --ignore-missing
+   # Linux
+   sha256sum -c checksums.txt --ignore-missing
+   ```
+3. 解压出二进制文件（`traceslice-agent-tracing` 或 `traceslice-agent-tracing.exe`）并放入 `PATH` 所在目录。
+
+### 升级方式
+
+直接重新执行一键安装命令即可原地原子升级到最新版本。只要安装目录不变，之前已注册的 Agent Hook 会自动继续生效，无需重新执行 `connect`。
+
+### 卸载方式
+
+1. 先清理已注册的 Agent Hook：
+   ```sh
+   traceslice-agent-tracing disconnect codex
+   traceslice-agent-tracing disconnect claude-code
+   # 对其他已接入的 Agent 重复执行 disconnect
+   ```
+2. 删除二进制文件：
+   - **macOS / Linux：** `rm -f "$HOME/.local/bin/traceslice-agent-tracing"`
+   - **Windows（PowerShell）：** `Remove-Item "$env:LOCALAPPDATA\TraceSlice" -Recurse -Force`
+3. *（可选）* 清理本地配置、游标状态和日志：
+   - **macOS / Linux：** `rm -rf "$HOME/.traceslice"`
+   - **Windows（PowerShell）：** `Remove-Item "$HOME\.traceslice" -Recurse -Force`
+
+### PATH 常见问题
+
+- **macOS / Linux 提示 `command not found`**：将 `$HOME/.local/bin` 加入对应 Shell 配置文件：
+  - Zsh（`~/.zshrc`）：`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
+  - Bash（`~/.bashrc`）：`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc`
+- **Windows 提示找不到命令**：安装脚本会自动写入用户级 `PATH` 并更新当前 PowerShell 会话。如果其他已打开的终端窗口仍找不到命令，请重新打开一个新的终端窗口。
+
 ## 已支持与规划中的 Agent
 
 | 状态 | Agent | 采集模式 |
@@ -30,6 +134,11 @@
 | 已支持 | **Qoder CN**（`qoder-cn`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 已支持 | **ZCode**（`zcode`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 规划中 | **企业级 HTTP Hook 类 Agent**（如千问办公、Qoder HTTP Hook） | Webhook 接收端 → OTLP 桥接 |
+
+### 部分 Agent 的额外运行时依赖说明
+
+- **DeepSeek Harness（`dsh`）**：采用原生 OTel 插件模式而非 Shell Hook。`connect dsh` 会写入 `cordis.patch.yml`，并在 `PATH` 中存在 `dsh` CLI 时自动执行 `dsh plugin --profile <p> add @loongsuite/dsh-plugin`。
+- **Grok Build（`grok-build`）**：核心轨迹与 Hook 事件缓冲采集零外部依赖；若本机 `PATH` 中安装了 `sqlite3` CLI，还会以只读方式读取本地 `state.vscdb` 补充模型、耗时与 Token 元数据（缺少 `sqlite3` 时自动降级，不影响正常上报）。
 
 ## 快速开始
 
