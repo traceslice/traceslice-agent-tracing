@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
 )
@@ -313,5 +315,177 @@ func TestRealNestedGrokBuildTranscriptAndMultiTurnBufferMerge(t *testing.T) {
 	}
 	if len(turns[1].ToolCalls) != 1 || turns[1].ToolCalls[0].Name != "git/status" || !strings.Contains(turns[1].ToolCalls[0].Result, "clean") {
 		t.Fatalf("unexpected turn 1 tool calls: %+v", turns[1].ToolCalls)
+	}
+}
+
+func TestPostToolUseModelUsageAndTimingEnrichment(t *testing.T) {
+	tmp := t.TempDir()
+	ad := &Adapter{HomeDir: tmp, BufferDir: filepath.Join(tmp, "buf")}
+
+	// Simulate real-time hook sequence: beforeSubmitPrompt -> postToolUse (Read, Glob) -> afterAgentResponse -> stop.
+	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-enrich-1","hook_event_name":"beforeSubmitPrompt","cwd":"/tmp/proj","model":"grok-4.6","prompt":"inspect repo"}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-enrich-1","hook_event_name":"postToolUse","model":"grok-4.6","tool_name":"Read","tool_input":{"path":"main.go"},"tool_output":"package main\nfunc main() {}","duration":12}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-enrich-1","hook_event_name":"postToolUse","model":"grok-4.6","tool_name":"Glob","tool_input":{"glob_pattern":"*.go"},"tool_response":"main.go\ngo.mod","duration":8}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-enrich-1","hook_event_name":"afterAgentResponse","model":"grok-4.6","usage":{"input_tokens":1200,"output_tokens":180,"cache_read_input_tokens":400,"reasoning_tokens":50}}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if _, err := ad.ParseHookStdin([]byte(`{"conversation_id":"conv-enrich-1","hook_event_name":"stop","model":"grok-4.6","status":"completed"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real Grok Build transcript format: NO model, NO usage, NO timestamps, NO tool_result.
+	tp := filepath.Join(tmp, "conv-enrich-1.jsonl")
+	transcript := strings.Join([]string{
+		`{"role":"user","message":{"content":[{"type":"text","text":"<user_query>inspect repo</user_query>"}]}}`,
+		`{"role":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"path":"main.go"}},{"type":"tool_use","name":"Glob","input":{"glob_pattern":"*.go"}}]}}`,
+		`{"role":"assistant","message":{"content":[{"type":"text","text":"Repo inspected."}]}}`,
+		`{"type":"turn_ended","status":"completed"}`,
+	}, "\n")
+	if err := os.WriteFile(tp, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := ad.ParseTranscript(tp)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(turns))
+	}
+	turn := turns[0]
+	if !turn.EndTime.After(turn.StartTime) {
+		t.Fatalf("expected positive turn duration, got start=%v end=%v", turn.StartTime, turn.EndTime)
+	}
+	// Tool calls must be enriched in-place (not duplicated!) with outputs and positive durations.
+	if len(turn.ToolCalls) != 2 {
+		t.Fatalf("expected 2 merged tool calls (no duplicates), got %d: %+v", len(turn.ToolCalls), turn.ToolCalls)
+	}
+	if turn.ToolCalls[0].Name != "Read" || !strings.Contains(turn.ToolCalls[0].Result, "package main") || !turn.ToolCalls[0].EndTime.After(turn.ToolCalls[0].StartTime) {
+		t.Fatalf("Read tool call not enriched: %+v", turn.ToolCalls[0])
+	}
+	if turn.ToolCalls[1].Name != "Glob" || !strings.Contains(turn.ToolCalls[1].Result, "go.mod") || !turn.ToolCalls[1].EndTime.After(turn.ToolCalls[1].StartTime) {
+		t.Fatalf("Glob tool call not enriched: %+v", turn.ToolCalls[1])
+	}
+	// LLM calls must have model, provider, usage, and non-zero durations.
+	if len(turn.LLMCalls) != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", len(turn.LLMCalls))
+	}
+	for i, lc := range turn.LLMCalls {
+		if lc.Model != "grok-4.6" || lc.Provider != "xai" {
+			t.Fatalf("llm[%d] missing model/provider: model=%q provider=%q", i, lc.Model, lc.Provider)
+		}
+		if !lc.EndTime.After(lc.StartTime) {
+			t.Fatalf("llm[%d] has zero duration: start=%v end=%v", i, lc.StartTime, lc.EndTime)
+		}
+	}
+	lastLLM := turn.LLMCalls[len(turn.LLMCalls)-1]
+	if lastLLM.Usage.Input != 1200 || lastLLM.Usage.Output != 180 || lastLLM.Usage.CacheRead != 400 || lastLLM.Usage.Reasoning != 50 {
+		t.Fatalf("unexpected usage on last LLM call: %+v", lastLLM.Usage)
+	}
+}
+
+func TestVSCDBEnrichmentPopulatesModelTimingAndToolResults(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 CLI not available")
+	}
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "state.vscdb")
+	cid := "11111111-2222-3333-4444-555555555555"
+
+	composerJSON := `{
+		"contextTokensUsed": 42000,
+		"modelConfig": {
+			"modelName": "grok-4.6",
+			"selectedModels": [{"modelId": "grok-4.6", "parameters": [{"id": "effort", "value": "high"}]}]
+		},
+		"fullConversationHeadersOnly": [
+			{"bubbleId": "b1", "type": 1, "createdAt": "2026-12-22T08:00:00.000Z"},
+			{"bubbleId": "b2", "type": 2, "createdAt": "2026-12-22T08:00:02.000Z"},
+			{"bubbleId": "b3", "type": 2, "createdAt": "2026-12-22T08:00:02.100Z"},
+			{"bubbleId": "b4", "type": 2, "createdAt": "2026-12-22T08:00:02.350Z"},
+			{"bubbleId": "b5", "type": 2, "createdAt": "2026-12-22T08:00:05.000Z"}
+		]
+	}`
+	b1JSON := `{"type":1,"createdAt":"2026-12-22T08:00:00.000Z","modelInfo":{"modelName":"grok-4.6"}}`
+	b2JSON := `{"type":2,"createdAt":"2026-12-22T08:00:02.000Z","text":"Reading file."}`
+	b3JSON := `{"type":2,"createdAt":"2026-12-22T08:00:02.100Z","toolFormerData":{"toolCallId":"call-1","name":"read_file_v2","status":"completed","rawArgs":"{\"path\":\"a.go\"}","result":"{\"totalLinesInFile\":42}"}}`
+	b4JSON := `{"type":2,"createdAt":"2026-12-22T08:00:02.350Z","toolFormerData":{"toolCallId":"call-2","name":"glob_file_search","status":"completed","rawArgs":"{\"glob_pattern\":\"*.go\"}","result":"{\"files\":[\"a.go\"]}"}}`
+	b5JSON := `{"type":2,"createdAt":"2026-12-22T08:00:05.000Z","text":"Done.","tokenCount":{"inputTokens":900,"outputTokens":100}}`
+
+	sqlStmt := strings.Join([]string{
+		"CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);",
+		"INSERT INTO cursorDiskKV VALUES ('composerData:" + cid + "', '" + strings.ReplaceAll(composerJSON, "'", "''") + "');",
+		"INSERT INTO cursorDiskKV VALUES ('bubbleId:" + cid + ":b1', '" + strings.ReplaceAll(b1JSON, "'", "''") + "');",
+		"INSERT INTO cursorDiskKV VALUES ('bubbleId:" + cid + ":b2', '" + strings.ReplaceAll(b2JSON, "'", "''") + "');",
+		"INSERT INTO cursorDiskKV VALUES ('bubbleId:" + cid + ":b3', '" + strings.ReplaceAll(b3JSON, "'", "''") + "');",
+		"INSERT INTO cursorDiskKV VALUES ('bubbleId:" + cid + ":b4', '" + strings.ReplaceAll(b4JSON, "'", "''") + "');",
+		"INSERT INTO cursorDiskKV VALUES ('bubbleId:" + cid + ":b5', '" + strings.ReplaceAll(b5JSON, "'", "''") + "');",
+	}, "\n")
+	cmd := exec.Command("sqlite3", dbPath, sqlStmt)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create test sqlite db: %v (%s)", err, string(out))
+	}
+
+	tp := filepath.Join(tmp, cid+".jsonl")
+	transcript := strings.Join([]string{
+		`{"role":"user","message":{"content":[{"type":"text","text":"<user_query>check a.go</user_query>"}]}}`,
+		`{"role":"assistant","message":{"content":[{"type":"text","text":"Reading file."},{"type":"tool_use","name":"Read","input":{"path":"a.go"}},{"type":"tool_use","name":"Glob","input":{"glob_pattern":"*.go"}}]}}`,
+		`{"role":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}`,
+		`{"type":"turn_ended","status":"completed"}`,
+	}, "\n")
+	if err := os.WriteFile(tp, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := &Adapter{HomeDir: tmp, BufferDir: filepath.Join(tmp, "buf"), StateDBPath: dbPath}
+	turns, err := ad.ParseTranscript(tp)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(turns))
+	}
+	turn := turns[0]
+	if turn.ReasoningEffort != "high" {
+		t.Fatalf("expected reasoning_effort=high, got %q", turn.ReasoningEffort)
+	}
+	if turn.Metadata["grok-build.context_tokens_used"] != "42000" {
+		t.Fatalf("expected context_tokens_used=42000, got %v", turn.Metadata)
+	}
+	if d := turn.EndTime.Sub(turn.StartTime); d != 5*time.Second {
+		t.Fatalf("expected turn duration 5s, got %v", d)
+	}
+	if len(turn.ToolCalls) != 2 {
+		t.Fatalf("expected 2 tool calls, got %d", len(turn.ToolCalls))
+	}
+	if !strings.Contains(turn.ToolCalls[0].Result, "totalLinesInFile") || turn.ToolCalls[0].EndTime.Sub(turn.ToolCalls[0].StartTime) != 250*time.Millisecond {
+		t.Fatalf("unexpected Read tool call: %+v", turn.ToolCalls[0])
+	}
+	if !strings.Contains(turn.ToolCalls[1].Result, "a.go") {
+		t.Fatalf("unexpected Glob tool call: %+v", turn.ToolCalls[1])
+	}
+	if len(turn.LLMCalls) != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", len(turn.LLMCalls))
+	}
+	for i, lc := range turn.LLMCalls {
+		if lc.Model != "grok-4.6" || lc.Provider != "xai" {
+			t.Fatalf("llm[%d] unexpected model/provider: %q / %q", i, lc.Model, lc.Provider)
+		}
+		if !lc.EndTime.After(lc.StartTime) {
+			t.Fatalf("llm[%d] zero duration: start=%v end=%v", i, lc.StartTime, lc.EndTime)
+		}
+	}
+	if turn.LLMCalls[1].Usage.Input != 900 || turn.LLMCalls[1].Usage.Output != 100 {
+		t.Fatalf("unexpected llm[1] usage: %+v", turn.LLMCalls[1].Usage)
 	}
 }

@@ -29,9 +29,12 @@ const (
 var (
 	grokBuildHookEvents = []string{
 		"beforeSubmitPrompt",
+		"postToolUse",
+		"postToolUseFailure",
 		"afterShellExecution",
 		"afterFileEdit",
 		"afterMCPExecution",
+		"afterAgentResponse",
 		"stop",
 	}
 	grokBuildTimestampTagRe = regexp.MustCompile(`(?s)^\s*<timestamp>(.*?)</timestamp>\s*`)
@@ -40,15 +43,18 @@ var (
 
 // Adapter implements agent.ContextualTranscriptAdapter for Grok Build (formerly Cursor).
 // Grok Build desktop app uses ~/.cursor/hooks.json (project: .cursor/hooks.json) and emits
-// intermediate tool events across multiple hooks (beforeSubmitPrompt, afterShellExecution,
-// afterFileEdit, afterMCPExecution), finalizing on `stop`.
-// Intermediate hooks append quickly to a local per-conversation JSONL buffer;
-// `stop` merges buffered tool events with Grok Build's transcript into full IR turns.
+// intermediate tool/response events across multiple hooks (beforeSubmitPrompt, postToolUse,
+// postToolUseFailure, afterShellExecution, afterFileEdit, afterMCPExecution, afterAgentResponse),
+// finalizing on `stop`.
+// Hooks append quickly to a local per-conversation JSONL buffer; `stop` merges buffered events
+// and optional local state.vscdb metadata with Grok Build's transcript into full IR turns.
 type Adapter struct {
 	// HomeDir overrides os.UserHomeDir() in tests.
 	HomeDir string
 	// BufferDir overrides ~/.traceslice/state/grok-build-events in tests.
 	BufferDir string
+	// StateDBPath overrides Cursor/Grok Build's state.vscdb path in tests.
+	StateDBPath string
 }
 
 // New returns a Grok Build adapter.
@@ -159,7 +165,7 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	return agent.InstallResult{
 		ConfigPath: path,
 		Notes: []string{
-			"Registered Grok Build lifecycle hooks (beforeSubmitPrompt, afterShellExecution, afterFileEdit, afterMCPExecution, stop) in " + path,
+			"Registered Grok Build lifecycle hooks (" + strings.Join(grokBuildHookEvents, ", ") + ") in " + path,
 		},
 	}, nil
 }
@@ -262,9 +268,9 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 		cwd = raw.WorkspaceRoots[0]
 	}
 
-	// Buffer every intermediate hook event so `stop` can merge prompt timestamps + tool outputs
-	// even when Grok Build's transcript omits shell/MCP outputs or timestamps.
-	if sid != "" && evName != "" && evName != "stop" {
+	// Buffer every hook event (including `stop`) so turn end timestamps, model, usage,
+	// and tool outputs/durations are preserved even when the transcript omits them.
+	if sid != "" && evName != "" {
 		_ = a.appendBufferedEvent(sid, cwd, raw)
 	}
 
@@ -420,7 +426,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					Metadata:       map[string]string{AgentName + ".turn_number": strconv.Itoa(turnIdx)},
 					LastSourceLine: lineNo,
 				}
-			case "afterShellExecution", "afterFileEdit", "afterMCPExecution":
+			case "postToolUse", "postToolUseFailure", "afterShellExecution", "afterFileEdit", "afterMCPExecution":
 				if cur == nil {
 					turnIdx++
 					cur = &ir.Turn{
@@ -441,6 +447,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					cur.EndTime = ts
 				}
 				cur.LastSourceLine = lineNo
+			case "afterAgentResponse", "stop":
+				if cur != nil && !ts.IsZero() && ts.After(cur.EndTime) {
+					cur.EndTime = ts
+					cur.LastSourceLine = lineNo
+				}
 			}
 			continue
 		}
@@ -556,6 +567,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				})
 			}
 
+			usage := extractTranscriptUsage(msg)
 			cur.LLMCalls = append(cur.LLMCalls, ir.LLMCall{
 				ID:           fmt.Sprintf("grok-build-llm-%d", lineNo),
 				Provider:     inferProvider(model),
@@ -564,6 +576,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				EndTime:      ts,
 				Input:        cloneMessages(history),
 				Output:       []ir.Message{outMsg},
+				Usage:        usage,
 				FinishReason: finishReason,
 			})
 			history = appendCappedHistory(history, outMsg)
@@ -582,12 +595,17 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 	}
 	flushTurn()
 
-	// If we parsed a Grok Build transcript file (not the buffer itself), merge buffered hook events per-turn.
-	if bufPath, err := a.bufferFilePath(sid); err == nil && bufPath != path {
-		if bufferedTurns := a.readBufferedTurns(bufPath); len(bufferedTurns) > 0 && len(turns) > 0 {
+	// If we parsed a Grok Build transcript file (not the buffer itself), enrich with
+	// local state.vscdb metadata and buffered hook events per-turn.
+	if bufPath, err := a.bufferFilePath(sid); err == nil && bufPath != path && len(turns) > 0 {
+		if vscdbTurns := a.readVSCDBTurns(sid); len(vscdbTurns) > 0 {
+			mergeVSCDBTurns(turns, vscdbTurns)
+		}
+		if bufferedTurns := a.readBufferedTurns(bufPath); len(bufferedTurns) > 0 {
 			mergeBufferedTurns(turns, bufferedTurns)
 		}
 	}
+	finalizeTurns(turns)
 	return agent.ParseResult{
 		Turns:    turns,
 		Warnings: warnings,
@@ -595,10 +613,51 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 }
 
 type bufferedTurn struct {
-	StartTime time.Time
-	EndTime   time.Time
-	CWD       string
-	Tools     []ir.ToolCall
+	StartTime   time.Time
+	EndTime     time.Time
+	CWD         string
+	Model       string
+	LLMEndTimes []time.Time
+	LLMUsages   []ir.TokenUsage
+	Tools       []ir.ToolCall
+}
+
+func mergeVSCDBTurns(turns []ir.Turn, vscdb []vscdbTurn) {
+	offset := len(turns) - len(vscdb)
+	for i, vt := range vscdb {
+		ti := i + offset
+		if ti < 0 || ti >= len(turns) {
+			continue
+		}
+		t := &turns[ti]
+		if !vt.StartTime.IsZero() && (t.StartTime.IsZero() || vt.StartTime.Before(t.StartTime)) {
+			t.StartTime = vt.StartTime
+		}
+		if !vt.EndTime.IsZero() && (t.EndTime.IsZero() || vt.EndTime.After(t.EndTime)) {
+			t.EndTime = vt.EndTime
+		}
+		if t.ReasoningEffort == "" && vt.ReasoningEffort != "" {
+			t.ReasoningEffort = vt.ReasoningEffort
+		}
+		if vt.ContextTokensUsed > 0 {
+			if t.Metadata == nil {
+				t.Metadata = map[string]string{}
+			}
+			t.Metadata[AgentName+".context_tokens_used"] = strconv.FormatInt(vt.ContextTokensUsed, 10)
+		}
+		if vt.Model != "" {
+			applyModelToTurn(t, vt.Model)
+		}
+		if len(vt.LLMUsages) > 0 {
+			applyUsagesToTurn(t, vt.LLMUsages)
+		}
+		if len(vt.Tools) > 0 {
+			mergeToolCallsIntoTurn(t, vt.Tools, false)
+		}
+		if len(vt.LLMEndTimes) > 0 {
+			applyLLMEndTimesToTurn(t, vt.LLMEndTimes)
+		}
+	}
 }
 
 func mergeBufferedTurns(turns []ir.Turn, buffered []bufferedTurn) {
@@ -614,14 +673,295 @@ func mergeBufferedTurns(turns []ir.Turn, buffered []bufferedTurn) {
 		if t.CWD == "" && bt.CWD != "" {
 			t.CWD = bt.CWD
 		}
-		if t.StartTime.IsZero() && !bt.StartTime.IsZero() {
+		if !bt.StartTime.IsZero() && (t.StartTime.IsZero() || bt.StartTime.Before(t.StartTime)) {
 			t.StartTime = bt.StartTime
 		}
 		if !bt.EndTime.IsZero() && (t.EndTime.IsZero() || bt.EndTime.After(t.EndTime)) {
 			t.EndTime = bt.EndTime
 		}
+		if bt.Model != "" {
+			applyModelToTurn(t, bt.Model)
+		}
+		if len(bt.LLMUsages) > 0 {
+			applyUsagesToTurn(t, bt.LLMUsages)
+		}
 		if len(bt.Tools) > 0 {
-			t.ToolCalls = append(t.ToolCalls, bt.Tools...)
+			mergeToolCallsIntoTurn(t, bt.Tools, true)
+		}
+		if len(bt.LLMEndTimes) > 0 {
+			applyLLMEndTimesToTurn(t, bt.LLMEndTimes)
+		}
+	}
+}
+
+func applyModelToTurn(t *ir.Turn, model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	prov := inferProvider(model)
+	for i := range t.LLMCalls {
+		if t.LLMCalls[i].Model == "" {
+			t.LLMCalls[i].Model = model
+		}
+		if t.LLMCalls[i].Provider == "" {
+			t.LLMCalls[i].Provider = inferProvider(t.LLMCalls[i].Model)
+			if t.LLMCalls[i].Provider == "" {
+				t.LLMCalls[i].Provider = prov
+			}
+		}
+	}
+}
+
+func applyUsagesToTurn(t *ir.Turn, usages []ir.TokenUsage) {
+	if len(t.LLMCalls) == 0 || len(usages) == 0 {
+		return
+	}
+	if len(usages) == len(t.LLMCalls) {
+		for i := range t.LLMCalls {
+			if isEmptyUsage(t.LLMCalls[i].Usage) {
+				t.LLMCalls[i].Usage = usages[i]
+			}
+		}
+		return
+	}
+	// Align from the end when fewer usage records exist (e.g. a single turn-level usage on stop).
+	offset := len(t.LLMCalls) - len(usages)
+	for i, u := range usages {
+		li := i + offset
+		if li >= 0 && li < len(t.LLMCalls) && isEmptyUsage(t.LLMCalls[li].Usage) {
+			t.LLMCalls[li].Usage = u
+		}
+	}
+}
+
+func isEmptyUsage(u ir.TokenUsage) bool {
+	return u.Input == 0 && u.Output == 0 && u.Total == 0 && u.CacheRead == 0 && u.CacheWrite == 0 && u.Reasoning == 0
+}
+
+func applyLLMEndTimesToTurn(t *ir.Turn, endTimes []time.Time) {
+	if len(t.LLMCalls) == 0 || len(endTimes) == 0 {
+		return
+	}
+	if len(endTimes) == len(t.LLMCalls) {
+		for i := range t.LLMCalls {
+			if t.LLMCalls[i].EndTime.IsZero() {
+				t.LLMCalls[i].EndTime = endTimes[i]
+			}
+		}
+		return
+	}
+	// Map monotonically onto LLMCalls when bubble counts differ (e.g. thinking + text bubbles).
+	if len(endTimes) > len(t.LLMCalls) {
+		for i := range t.LLMCalls {
+			idx := (i+1)*len(endTimes)/len(t.LLMCalls) - 1
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= len(endTimes) {
+				idx = len(endTimes) - 1
+			}
+			if t.LLMCalls[i].EndTime.IsZero() {
+				t.LLMCalls[i].EndTime = endTimes[idx]
+			}
+		}
+	}
+}
+
+func canonicalToolName(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "read", "read_file", "read_file_v2", "readfile":
+		return "read"
+	case "glob", "glob_file_search", "file_search", "list_dir":
+		return "glob"
+	case "grep", "ripgrep_raw_search", "grep_search", "codebase_search":
+		return "grep"
+	case "shell", "bash", "run_terminal_cmd", "run_terminal_command":
+		return "shell"
+	case "edit", "write", "file_edit", "edit_file", "edit_file_v2", "search_replace", "write_file":
+		return "edit"
+	case "getdynamictools", "get_mcp_tools":
+		return "get_mcp_tools"
+	default:
+		return n
+	}
+}
+
+// mergeToolCallsIntoTurn enriches transcript-parsed ToolCalls with Result/Error/Timing from
+// incoming tool records (matched by CallID or canonical tool name in sequence).
+// If appendUnmatched is true (for buffered hook events), any unmatched incoming tools are appended.
+func mergeToolCallsIntoTurn(t *ir.Turn, incoming []ir.ToolCall, appendUnmatched bool) {
+	used := make([]bool, len(t.ToolCalls))
+	for _, inc := range incoming {
+		matchedIdx := -1
+		// 1. Exact CallID match.
+		if inc.CallID != "" {
+			for i := range t.ToolCalls {
+				if !used[i] && t.ToolCalls[i].CallID == inc.CallID {
+					matchedIdx = i
+					break
+				}
+			}
+		}
+		// 2. Canonical tool name sequential match.
+		if matchedIdx < 0 {
+			incCanon := canonicalToolName(inc.Name)
+			for i := range t.ToolCalls {
+				if !used[i] && canonicalToolName(t.ToolCalls[i].Name) == incCanon {
+					matchedIdx = i
+					break
+				}
+			}
+		}
+		if matchedIdx >= 0 {
+			used[matchedIdx] = true
+			dst := &t.ToolCalls[matchedIdx]
+			if inc.Result != "" && dst.Result == "" {
+				dst.Result = inc.Result
+			}
+			if inc.IsError && !dst.IsError {
+				dst.IsError = true
+				if dst.ErrorMessage == "" {
+					dst.ErrorMessage = inc.ErrorMessage
+				}
+			}
+			if !inc.StartTime.IsZero() && dst.StartTime.IsZero() {
+				dst.StartTime = inc.StartTime
+			}
+			if !inc.EndTime.IsZero() && (dst.EndTime.IsZero() || inc.EndTime.After(dst.EndTime)) {
+				dst.EndTime = inc.EndTime
+			}
+			if !dst.StartTime.IsZero() && dst.EndTime.Before(dst.StartTime) {
+				dst.EndTime = dst.StartTime
+			}
+			continue
+		}
+		if appendUnmatched {
+			t.ToolCalls = append(t.ToolCalls, inc)
+			used = append(used, true)
+		}
+	}
+}
+
+// finalizeTurns reconstructs missing LLMCall/ToolCall timestamps within each turn's
+// [StartTime, EndTime] window so spans have realistic non-zero durations when turn bounds exist.
+func finalizeTurns(turns []ir.Turn) {
+	for i := range turns {
+		t := &turns[i]
+		// Ensure turn bounds encompass all child spans.
+		for _, tc := range t.ToolCalls {
+			if !tc.StartTime.IsZero() && (t.StartTime.IsZero() || tc.StartTime.Before(t.StartTime)) {
+				t.StartTime = tc.StartTime
+			}
+			if !tc.EndTime.IsZero() && (t.EndTime.IsZero() || tc.EndTime.After(t.EndTime)) {
+				t.EndTime = tc.EndTime
+			}
+		}
+		for _, lc := range t.LLMCalls {
+			if !lc.StartTime.IsZero() && (t.StartTime.IsZero() || lc.StartTime.Before(t.StartTime)) {
+				t.StartTime = lc.StartTime
+			}
+			if !lc.EndTime.IsZero() && (t.EndTime.IsZero() || lc.EndTime.After(t.EndTime)) {
+				t.EndTime = lc.EndTime
+			}
+		}
+		if t.StartTime.IsZero() || !t.EndTime.After(t.StartTime) || len(t.LLMCalls) == 0 {
+			continue
+		}
+
+		// Build map from CallID -> ToolCall for fast lookup of each LLMCall's emitted tool calls.
+		toolByID := make(map[string]ir.ToolCall, len(t.ToolCalls))
+		for _, tc := range t.ToolCalls {
+			if tc.CallID != "" {
+				toolByID[tc.CallID] = tc
+			}
+		}
+
+		cursor := t.StartTime
+		for j := range t.LLMCalls {
+			lc := &t.LLMCalls[j]
+			if lc.StartTime.IsZero() {
+				lc.StartTime = cursor
+				lc.TimingEstimated = true
+			}
+			// If EndTime is missing, infer from the earliest tool call emitted by this LLM step,
+			// or from the turn EndTime for the final LLM call.
+			if lc.EndTime.IsZero() || !lc.EndTime.After(lc.StartTime) {
+				var earliestTool time.Time
+				var latestToolEnd time.Time
+				for _, outMsg := range lc.Output {
+					for _, mtc := range outMsg.ToolCalls {
+						if tc, ok := toolByID[mtc.ID]; ok {
+							if !tc.StartTime.IsZero() && (earliestTool.IsZero() || tc.StartTime.Before(earliestTool)) {
+								earliestTool = tc.StartTime
+							}
+							if !tc.EndTime.IsZero() && tc.EndTime.After(latestToolEnd) {
+								latestToolEnd = tc.EndTime
+							}
+						}
+					}
+				}
+				if !earliestTool.IsZero() && earliestTool.After(lc.StartTime) {
+					lc.EndTime = earliestTool
+					lc.TimingEstimated = true
+				} else if j == len(t.LLMCalls)-1 && t.EndTime.After(lc.StartTime) {
+					lc.EndTime = t.EndTime
+					lc.TimingEstimated = true
+				}
+				if !latestToolEnd.IsZero() && latestToolEnd.After(cursor) {
+					cursor = latestToolEnd
+				} else if !lc.EndTime.IsZero() && lc.EndTime.After(cursor) {
+					cursor = lc.EndTime
+				}
+			} else {
+				// Advance cursor past this LLMCall and any tool calls it emitted.
+				if lc.EndTime.After(cursor) {
+					cursor = lc.EndTime
+				}
+				for _, outMsg := range lc.Output {
+					for _, mtc := range outMsg.ToolCalls {
+						if tc, ok := toolByID[mtc.ID]; ok && !tc.EndTime.IsZero() && tc.EndTime.After(cursor) {
+							cursor = tc.EndTime
+						}
+					}
+				}
+			}
+		}
+
+		// Fallback: if any intermediate LLMCalls still have zero duration inside a positive turn window,
+		// distribute them evenly across the remaining gap up to the next known boundary.
+		for j := range t.LLMCalls {
+			lc := &t.LLMCalls[j]
+			if !lc.StartTime.IsZero() && lc.EndTime.After(lc.StartTime) {
+				continue
+			}
+			nextBound := t.EndTime
+			for k := j + 1; k < len(t.LLMCalls); k++ {
+				if !t.LLMCalls[k].StartTime.IsZero() && t.LLMCalls[k].StartTime.After(lc.StartTime) {
+					nextBound = t.LLMCalls[k].StartTime
+					break
+				}
+			}
+			if !lc.StartTime.IsZero() && nextBound.After(lc.StartTime) {
+				// Split evenly across consecutive zero-duration calls up to nextBound.
+				spanCount := 1
+				for k := j + 1; k < len(t.LLMCalls); k++ {
+					if t.LLMCalls[k].EndTime.After(t.LLMCalls[k].StartTime) {
+						break
+					}
+					spanCount++
+				}
+				sliceDur := nextBound.Sub(lc.StartTime) / time.Duration(spanCount)
+				if sliceDur > 0 {
+					base := lc.StartTime
+					for k := 0; k < spanCount; k++ {
+						t.LLMCalls[j+k].StartTime = base.Add(time.Duration(k) * sliceDur)
+						t.LLMCalls[j+k].EndTime = base.Add(time.Duration(k+1) * sliceDur)
+						t.LLMCalls[j+k].TimingEstimated = true
+					}
+				}
+			}
 		}
 	}
 }
@@ -644,6 +984,12 @@ func (a *Adapter) appendBufferedEvent(sessionID, cwd string, raw rawEvent) error
 		return err
 	}
 	output := raw.Output
+	if output == "" && len(raw.ToolOutput) > 0 {
+		output = flattenMessageContent(raw.ToolOutput)
+	}
+	if output == "" && len(raw.ToolResponse) > 0 {
+		output = flattenMessageContent(raw.ToolResponse)
+	}
 	if output == "" && (raw.Stdout != "" || raw.Stderr != "") {
 		output = strings.TrimSpace(strings.Join(nonEmpty(raw.Stdout, raw.Stderr), "\n"))
 	}
@@ -654,21 +1000,37 @@ func (a *Adapter) appendBufferedEvent(sessionID, cwd string, raw rawEvent) error
 	if summary == "" && len(raw.Edits) > 0 {
 		summary = fmt.Sprintf("%d edit(s)", len(raw.Edits))
 	}
+	dur := raw.Duration
+	if dur == 0 {
+		dur = raw.DurationMs
+	}
+	if dur == 0 {
+		dur = raw.DurationMsCamel
+	}
+	errMsg := flattenMessageContent(raw.Error)
+	if errMsg == "" {
+		errMsg = raw.ErrorMessage
+	}
 	rec := bufferedRecord{
 		Timestamp:      time.Now().UTC().Format(time.RFC3339Nano),
 		ConversationID: sessionID,
 		HookEventName:  firstNonEmpty(raw.HookEventName, raw.Event),
 		CWD:            cwd,
+		Model:          firstNonEmpty(raw.Model, raw.ModelName, raw.ModelNameCamel),
 		Prompt:         raw.Prompt,
 		Command:        raw.Command,
 		Output:         output,
 		ExitCode:       raw.ExitCode,
-		DurationMs:     raw.Duration,
+		DurationMs:     dur,
 		FilePath:       raw.FilePath,
 		Summary:        summary,
 		ToolName:       raw.ToolName,
+		ToolUseID:      firstNonEmpty(raw.ToolUseID, raw.ToolUseIDCamel, raw.CallID),
 		MCPServerName:  raw.MCPServerName,
 		ToolInput:      raw.ToolInput,
+		IsError:        raw.IsError || errMsg != "",
+		ErrorMessage:   errMsg,
+		Usage:          extractRawUsage(raw),
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
@@ -710,12 +1072,34 @@ func (a *Adapter) readBufferedTurns(path string) []bufferedTurn {
 				StartTime: ts,
 				EndTime:   ts,
 				CWD:       ev.CWD,
+				Model:     ev.Model,
+			}
+			continue
+		}
+		if ev.HookEventName == "afterAgentResponse" || ev.HookEventName == "stop" {
+			if cur == nil {
+				cur = &bufferedTurn{StartTime: ts, EndTime: ts, CWD: ev.CWD, Model: ev.Model}
+			}
+			if cur.Model == "" && ev.Model != "" {
+				cur.Model = ev.Model
+			}
+			if !ts.IsZero() && ts.After(cur.EndTime) {
+				cur.EndTime = ts
+			}
+			if ev.HookEventName == "afterAgentResponse" && !ts.IsZero() {
+				cur.LLMEndTimes = append(cur.LLMEndTimes, ts)
+			}
+			if ev.Usage != nil && !isEmptyUsage(*ev.Usage) {
+				cur.LLMUsages = append(cur.LLMUsages, *ev.Usage)
 			}
 			continue
 		}
 		if tc, ok := bufferedEventToToolCall(ev, lineNo); ok {
 			if cur == nil {
-				cur = &bufferedTurn{StartTime: tc.StartTime, EndTime: tc.EndTime, CWD: ev.CWD}
+				cur = &bufferedTurn{StartTime: tc.StartTime, EndTime: tc.EndTime, CWD: ev.CWD, Model: ev.Model}
+			}
+			if cur.Model == "" && ev.Model != "" {
+				cur.Model = ev.Model
 			}
 			cur.Tools = append(cur.Tools, tc)
 			if !tc.EndTime.IsZero() && tc.EndTime.After(cur.EndTime) {
@@ -737,6 +1121,30 @@ func bufferedEventToToolCall(ev bufferedRecord, lineNo int) (ir.ToolCall, bool) 
 	}
 
 	switch ev.HookEventName {
+	case "postToolUse", "postToolUseFailure":
+		name := ev.ToolName
+		if name == "" {
+			name = "tool"
+		}
+		callID := ev.ToolUseID
+		if callID == "" {
+			callID = fmt.Sprintf("tool-%d", lineNo)
+		}
+		isErr := ev.HookEventName == "postToolUseFailure" || ev.IsError
+		errMsg := ev.ErrorMessage
+		if isErr && errMsg == "" {
+			errMsg = ev.Output
+		}
+		return ir.ToolCall{
+			CallID:       callID,
+			Name:         name,
+			Arguments:    flattenRawJSON(ev.ToolInput),
+			Result:       ev.Output,
+			IsError:      isErr,
+			ErrorMessage: errMsg,
+			StartTime:    startTS,
+			EndTime:      endTS,
+		}, true
 	case "afterShellExecution":
 		isErr := ev.ExitCode != nil && *ev.ExitCode != 0
 		errMsg := ""
@@ -783,31 +1191,124 @@ func bufferedEventToToolCall(ev bufferedRecord, lineNo int) (ir.ToolCall, bool) 
 	}
 }
 
+type rawUsage struct {
+	InputTokens        int64 `json:"input_tokens"`
+	PromptTokens       int64 `json:"prompt_tokens"`
+	InputTokensCamel   int64 `json:"inputTokens"`
+	OutputTokens       int64 `json:"output_tokens"`
+	CompletionTokens   int64 `json:"completion_tokens"`
+	OutputTokensCamel  int64 `json:"outputTokens"`
+	TotalTokens        int64 `json:"total_tokens"`
+	TotalTokensCamel   int64 `json:"totalTokens"`
+	CacheRead          int64 `json:"cache_read_input_tokens"`
+	CacheReadCamel     int64 `json:"cacheReadTokens"`
+	CacheWrite         int64 `json:"cache_creation_input_tokens"`
+	CacheWriteCamel    int64 `json:"cacheWriteTokens"`
+	ReasoningTokens    int64 `json:"reasoning_tokens"`
+	ReasoningCamel     int64 `json:"reasoningTokens"`
+}
+
+func (u *rawUsage) toIR() ir.TokenUsage {
+	if u == nil {
+		return ir.TokenUsage{}
+	}
+	in := firstPositive(u.InputTokens, u.PromptTokens, u.InputTokensCamel)
+	out := firstPositive(u.OutputTokens, u.CompletionTokens, u.OutputTokensCamel)
+	tot := firstPositive(u.TotalTokens, u.TotalTokensCamel)
+	cr := firstPositive(u.CacheRead, u.CacheReadCamel)
+	cw := firstPositive(u.CacheWrite, u.CacheWriteCamel)
+	reas := firstPositive(u.ReasoningTokens, u.ReasoningCamel)
+	if tot == 0 && (in > 0 || out > 0) {
+		tot = in + out
+	}
+	return ir.TokenUsage{
+		Input:      in,
+		Output:     out,
+		Total:      tot,
+		CacheRead:  cr,
+		CacheWrite: cw,
+		Reasoning:  reas,
+	}
+}
+
+func firstPositive(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func extractRawUsage(raw rawEvent) *ir.TokenUsage {
+	u := raw.Usage.toIR()
+	if isEmptyUsage(u) {
+		u = (&rawUsage{
+			InputTokens:  raw.InputTokens,
+			OutputTokens: raw.OutputTokens,
+			TotalTokens:  raw.TotalTokens,
+		}).toIR()
+	}
+	if isEmptyUsage(u) {
+		return nil
+	}
+	return &u
+}
+
+func extractTranscriptUsage(msg transcriptLine) ir.TokenUsage {
+	if msg.Usage != nil {
+		if u := msg.Usage.toIR(); !isEmptyUsage(u) {
+			return u
+		}
+	}
+	if msg.Message != nil && msg.Message.Usage != nil {
+		return msg.Message.Usage.toIR()
+	}
+	return ir.TokenUsage{}
+}
+
 type rawEvent struct {
-	ConversationID string            `json:"conversation_id"`
-	SessionID      string            `json:"session_id"`
-	GenerationID   string            `json:"generation_id"`
-	TranscriptPath string            `json:"transcript_path"`
-	HookEventName  string            `json:"hook_event_name"`
-	Event          string            `json:"event"`
-	Status         string            `json:"status"`
-	CWD            string            `json:"cwd"`
-	WorkDir        string            `json:"work_dir"`
-	WorkspaceRoots []string          `json:"workspace_roots"`
-	Prompt         string            `json:"prompt"`
-	Command        string            `json:"command"`
-	Output         string            `json:"output"`
-	Stdout         string            `json:"stdout"`
-	Stderr         string            `json:"stderr"`
-	ExitCode       *int              `json:"exit_code"`
-	Duration       float64           `json:"duration"`
-	FilePath       string            `json:"file_path"`
-	Summary        string            `json:"summary"`
-	Edits          []json.RawMessage `json:"edits"`
-	ToolName       string            `json:"tool_name"`
-	MCPServerName  string            `json:"mcp_server_name"`
-	ToolInput      json.RawMessage   `json:"tool_input"`
-	ResultJSON     json.RawMessage   `json:"result_json"`
+	ConversationID  string            `json:"conversation_id"`
+	SessionID       string            `json:"session_id"`
+	GenerationID    string            `json:"generation_id"`
+	TranscriptPath  string            `json:"transcript_path"`
+	HookEventName   string            `json:"hook_event_name"`
+	Event           string            `json:"event"`
+	Status          string            `json:"status"`
+	CWD             string            `json:"cwd"`
+	WorkDir         string            `json:"work_dir"`
+	WorkspaceRoots  []string          `json:"workspace_roots"`
+	Model           string            `json:"model"`
+	ModelName       string            `json:"model_name"`
+	ModelNameCamel  string            `json:"modelName"`
+	Prompt          string            `json:"prompt"`
+	Command         string            `json:"command"`
+	Output          string            `json:"output"`
+	Stdout          string            `json:"stdout"`
+	Stderr          string            `json:"stderr"`
+	ExitCode        *int              `json:"exit_code"`
+	Duration        float64           `json:"duration"`
+	DurationMs      float64           `json:"duration_ms"`
+	DurationMsCamel float64           `json:"durationMs"`
+	FilePath        string            `json:"file_path"`
+	Summary         string            `json:"summary"`
+	Edits           []json.RawMessage `json:"edits"`
+	ToolName        string            `json:"tool_name"`
+	ToolUseID       string            `json:"tool_use_id"`
+	ToolUseIDCamel  string            `json:"toolUseId"`
+	CallID          string            `json:"call_id"`
+	MCPServerName   string            `json:"mcp_server_name"`
+	ToolInput       json.RawMessage   `json:"tool_input"`
+	ToolOutput      json.RawMessage   `json:"tool_output"`
+	ToolResponse    json.RawMessage   `json:"tool_response"`
+	ResultJSON      json.RawMessage   `json:"result_json"`
+	IsError         bool              `json:"is_error"`
+	Error           json.RawMessage   `json:"error"`
+	ErrorMessage    string            `json:"error_message"`
+	Usage           *rawUsage         `json:"usage"`
+	InputTokens     int64             `json:"input_tokens"`
+	OutputTokens    int64             `json:"output_tokens"`
+	TotalTokens     int64             `json:"total_tokens"`
 }
 
 type bufferedRecord struct {
@@ -815,6 +1316,7 @@ type bufferedRecord struct {
 	ConversationID string          `json:"conversation_id"`
 	HookEventName  string          `json:"hook_event_name"`
 	CWD            string          `json:"cwd,omitempty"`
+	Model          string          `json:"model,omitempty"`
 	Prompt         string          `json:"prompt,omitempty"`
 	Command        string          `json:"command,omitempty"`
 	Output         string          `json:"output,omitempty"`
@@ -823,8 +1325,12 @@ type bufferedRecord struct {
 	FilePath       string          `json:"file_path,omitempty"`
 	Summary        string          `json:"summary,omitempty"`
 	ToolName       string          `json:"tool_name,omitempty"`
+	ToolUseID      string          `json:"tool_use_id,omitempty"`
 	MCPServerName  string          `json:"mcp_server_name,omitempty"`
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
+	IsError        bool            `json:"is_error,omitempty"`
+	ErrorMessage   string          `json:"error_message,omitempty"`
+	Usage          *ir.TokenUsage  `json:"usage,omitempty"`
 }
 
 type transcriptLine struct {
@@ -836,12 +1342,14 @@ type transcriptLine struct {
 	Status    string           `json:"status"`
 	Error     json.RawMessage  `json:"error"`
 	Content   json.RawMessage  `json:"content"`
+	Usage     *rawUsage        `json:"usage"`
 	Message   *transcriptInner `json:"message"`
 }
 
 type transcriptInner struct {
 	Model   string          `json:"model"`
 	Content json.RawMessage `json:"content"`
+	Usage   *rawUsage       `json:"usage"`
 }
 
 type parsedToolUse struct {
