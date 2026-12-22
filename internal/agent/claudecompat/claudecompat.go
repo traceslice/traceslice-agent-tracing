@@ -15,10 +15,10 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
 )
 
-// Spec parameterizes a Claude-Hooks-compatible agent (WorkBuddy, Qoder, ZCode, etc.).
+// Spec parameterizes a Claude-Hooks-compatible agent (WorkBuddy, Qoder CN, ZCode, etc.).
 type Spec struct {
-	AgentName      string   // e.g. "workbuddy", "qoder", "zcode"
-	DirName        string   // e.g. ".workbuddy", ".qoder", ".zcode"
+	AgentName      string   // e.g. "workbuddy", "qoder-cn", "zcode"
+	DirName        string   // e.g. ".workbuddy", ".qoder-cn", ".zcode"
 	ConfigFileName string   // e.g. "settings.json" or "config.json"
 	SearchSubdirs  []string // subdirs under ~/<DirName> to search for fallback *.jsonl transcripts
 	SetHooksEnable bool     // true for agents like zcode that also require hooks.enabled = true

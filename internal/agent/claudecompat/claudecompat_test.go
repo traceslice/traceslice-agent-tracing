@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
-	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qoder"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
 )
@@ -16,7 +16,7 @@ func TestDomesticClaudeCompatAdapters(t *testing.T) {
 	home := t.TempDir()
 	adapters := []agent.TranscriptAdapter{
 		workbuddy.NewWithHome(home),
-		qoder.NewWithHome(home),
+		qodercn.NewWithHome(home),
 		zcode.NewWithHome(home),
 	}
 

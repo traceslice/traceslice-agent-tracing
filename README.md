@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Cursor**, **Antigravity**, **WorkBuddy**, **Qoder**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Cursor**, **Antigravity**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
 
 ## Why?
 
@@ -27,7 +27,7 @@ Modern CLI and desktop AI agents maintain rich multi-turn sessions, tool calls, 
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
 | Supported | **Cursor** (`cursor`) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop`) + transcript merge (`hook-transcript`) |
 | Supported | **WorkBuddy** (`workbuddy`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
-| Supported | **Qoder** (`qoder`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
+| Supported | **Qoder CN** (`qoder-cn`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **ZCode** (`zcode`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Planned | **Enterprise HTTP Hook agents** (e.g., QwenWork / Qoder HTTP hooks) | Webhook receiver → OTLP bridge |
 

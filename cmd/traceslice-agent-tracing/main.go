@@ -17,7 +17,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/cursor"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dsh"
-	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qoder"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/collector"
@@ -38,7 +38,7 @@ func main() {
 		codex.New(),
 		cursor.New(),
 		dsh.New(),
-		qoder.New(),
+		qodercn.New(),
 		workbuddy.New(),
 		zcode.New(),
 	)
