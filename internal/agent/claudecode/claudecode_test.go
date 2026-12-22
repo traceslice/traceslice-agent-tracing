@@ -319,3 +319,90 @@ func TestParseTranscriptExtractsAPIRequestShapeToolsAndSystemPrompt(t *testing.T
 		t.Fatalf("expected 3 merged turn tool defs, got %d", len(turn.ToolDefinitions))
 	}
 }
+
+func TestParseTranscriptSkipsUnfinalizedTrailingTurnInHookMode(t *testing.T) {
+	// Case 1: Only user message flushed to disk so far (Stop hook flush race).
+	onlyUser := `{"type":"user","uuid":"u-1","sessionId":"sess-race","timestamp":"2026-12-22T14:55:36.523Z","message":{"role":"user","content":"hi"}}` + "\n"
+	p := filepath.Join(t.TempDir(), "race.jsonl")
+	if err := os.WriteFile(p, []byte(onlyUser), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resHook, err := New().ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions(hook): %v", err)
+	}
+	if len(resHook.Turns) != 0 || resHook.SkippedUnfinalized != 1 {
+		t.Fatalf("expected 0 turns and 1 skipped unfinalized in hook mode, got turns=%d skipped=%d", len(resHook.Turns), resHook.SkippedUnfinalized)
+	}
+
+	// Manual sync mode (IncludeUnfinalized=true) still includes it.
+	resSync, err := New().ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: true})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions(sync): %v", err)
+	}
+	if len(resSync.Turns) != 1 || resSync.SkippedUnfinalized != 0 {
+		t.Fatalf("expected 1 turn in sync mode, got turns=%d skipped=%d", len(resSync.Turns), resSync.SkippedUnfinalized)
+	}
+
+	// Case 2: Mid-turn tool_use flushed without final assistant reply yet.
+	withToolUse := onlyUser +
+		`{"type":"assistant","uuid":"a-1","sessionId":"sess-race","timestamp":"2026-12-22T14:55:37.500Z","message":{"id":"msg_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use"}}` + "\n"
+	if err := os.WriteFile(p, []byte(withToolUse), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resMid, err := New().ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions(mid-turn): %v", err)
+	}
+	if len(resMid.Turns) != 0 || resMid.SkippedUnfinalized != 1 {
+		t.Fatalf("expected mid-turn tool_use to be skipped in hook mode, got turns=%d skipped=%d", len(resMid.Turns), resMid.SkippedUnfinalized)
+	}
+
+	// Case 3: Final assistant message with stop_reason=end_turn flushed.
+	complete := withToolUse +
+		`{"type":"user","uuid":"u-2","sessionId":"sess-race","timestamp":"2026-12-22T14:55:38.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}` + "\n" +
+		`{"type":"assistant","uuid":"a-2","sessionId":"sess-race","timestamp":"2026-12-22T14:55:39.195Z","message":{"id":"msg_2","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"Hi there!"}],"stop_reason":"end_turn"}}` + "\n"
+	if err := os.WriteFile(p, []byte(complete), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resDone, err := New().ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions(done): %v", err)
+	}
+	if len(resDone.Turns) != 1 || resDone.SkippedUnfinalized != 0 || len(resDone.Turns[0].LLMCalls) != 2 {
+		t.Fatalf("expected 1 finalized turn with 2 LLM calls, got turns=%d skipped=%d", len(resDone.Turns), resDone.SkippedUnfinalized)
+	}
+}
+
+func TestParseTranscriptUsesAPIRequestTimestampAndResponseModel(t *testing.T) {
+	transcript := strings.Join([]string{
+		`{"type":"user","uuid":"u-1","sessionId":"sess-req-ts","timestamp":"2026-12-22T14:55:47.176Z","message":{"role":"user","content":"hello"}}`,
+		`{"type":"api-request","sessionId":"sess-req-ts","id":"req-1","timestamp":"2026-12-22T14:55:47.270Z","querySource":"repl_main_thread"}`,
+		`{"type":"assistant","uuid":"a-1","sessionId":"sess-req-ts","timestamp":"2026-12-22T14:55:51.464Z","requestRef":"req-1","message":{"id":"msg_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"world"}],"stop_reason":"end_turn"}}`,
+	}, "\n")
+
+	p := filepath.Join(t.TempDir(), "req-ts.jsonl")
+	if err := os.WriteFile(p, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := New().ParseTranscript(p)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 || len(turns[0].LLMCalls) != 1 {
+		t.Fatalf("expected 1 turn with 1 LLM call, got %+v", turns)
+	}
+	call := turns[0].LLMCalls[0]
+	if call.TimingEstimated {
+		t.Fatalf("expected TimingEstimated=false when api-request timestamp is present")
+	}
+	if call.StartTime.Format("15:04:05.000") != "14:55:47.270" || call.EndTime.Format("15:04:05.000") != "14:55:51.464" {
+		t.Fatalf("expected exact timing 14:55:47.270->14:55:51.464, got %s->%s",
+			call.StartTime.Format("15:04:05.000"), call.EndTime.Format("15:04:05.000"))
+	}
+	if call.Model != "claude-opus-5-5" || call.ResponseModel != "claude-opus-5-5" {
+		t.Fatalf("expected Model and ResponseModel = claude-opus-5-5, got model=%q respModel=%q", call.Model, call.ResponseModel)
+	}
+}

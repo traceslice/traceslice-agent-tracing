@@ -187,17 +187,20 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 	var (
 		turns               []ir.Turn
 		cur                 *ir.Turn
+		curHasDuration      bool
 		turnIdx             int
 		llmByMsgID          = map[string]int{}             // message.id -> index in cur.LLMCalls
 		toolByCallID        = map[string]int{}             // tool_use.id -> index in cur.ToolCalls
 		msgToolSeen         = map[string]map[string]bool{} // message.id -> set of tool_use.id
 		shapesByHash        = map[string]claudeRequestShape{}
-		reqShapeByID        = map[string]string{} // api-request.id -> shapeHash
+		reqShapeByID        = map[string]string{}    // api-request.id -> shapeHash
+		reqTimeByID         = map[string]time.Time{} // api-request.id -> request timestamp
 		latestMainShapeHash string
 		history             []ir.Message
 		lastBoundaryTS      time.Time
 		lineNo              int
 		warnings            int
+		skippedUnfinalized  int
 	)
 
 	warn := func(msg string, args ...any) {
@@ -207,8 +210,33 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		}
 	}
 
-	flushTurn := func() {
+	isTurnFinalized := func(t *ir.Turn, hasDuration bool) bool {
+		if hasDuration {
+			return true
+		}
+		if len(t.LLMCalls) == 0 && len(t.ToolCalls) == 0 && strings.TrimSpace(t.FinalOutput) == "" {
+			return false
+		}
+		if len(t.LLMCalls) > 0 {
+			last := t.LLMCalls[len(t.LLMCalls)-1]
+			if last.FinishReason == "tool_calls" {
+				return false
+			}
+		}
+		return true
+	}
+
+	flushTurn := func(atEOF bool) {
 		if cur == nil {
+			return
+		}
+		if atEOF && !opts.IncludeUnfinalized && !isTurnFinalized(cur, curHasDuration) {
+			skippedUnfinalized++
+			cur = nil
+			curHasDuration = false
+			llmByMsgID = map[string]int{}
+			toolByCallID = map[string]int{}
+			msgToolSeen = map[string]map[string]bool{}
 			return
 		}
 		if cur.EndTime.IsZero() {
@@ -216,6 +244,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		}
 		turns = append(turns, *cur)
 		cur = nil
+		curHasDuration = false
 		llmByMsgID = map[string]int{}
 		toolByCallID = map[string]int{}
 		msgToolSeen = map[string]map[string]bool{}
@@ -251,8 +280,13 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			}
 
 		case "api-request":
-			if rec.ID != "" && rec.ShapeHash != "" {
-				reqShapeByID[rec.ID] = rec.ShapeHash
+			if rec.ID != "" {
+				if rec.ShapeHash != "" {
+					reqShapeByID[rec.ID] = rec.ShapeHash
+				}
+				if !ts.IsZero() {
+					reqTimeByID[rec.ID] = ts
+				}
 			}
 			if rec.ShapeHash != "" && (rec.QuerySource == "" || rec.QuerySource == "repl_main_thread") {
 				latestMainShapeHash = rec.ShapeHash
@@ -260,6 +294,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 
 		case "system":
 			if cur != nil && rec.Subtype == "turn_duration" {
+				curHasDuration = true
 				if !ts.IsZero() && ts.After(cur.EndTime) {
 					cur.EndTime = ts
 				} else if rec.DurationMs > 0 && !cur.StartTime.IsZero() {
@@ -306,7 +341,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				continue
 			}
 
-			flushTurn()
+			flushTurn(false)
 			turnIdx++
 			turnID := rec.UUID
 			if turnID == "" {
@@ -380,7 +415,10 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			if !exists {
 				startTS := ts
 				timingEst := false
-				if !lastBoundaryTS.IsZero() && (startTS.IsZero() || lastBoundaryTS.Before(startTS)) {
+				if reqTS, ok := reqTimeByID[rec.RequestRef]; ok && !reqTS.IsZero() && (startTS.IsZero() || !reqTS.After(startTS)) {
+					startTS = reqTS
+					timingEst = false
+				} else if !lastBoundaryTS.IsZero() && (startTS.IsZero() || lastBoundaryTS.Before(startTS)) {
 					startTS = lastBoundaryTS
 					timingEst = true
 				}
@@ -388,6 +426,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					ID:              msgID,
 					Provider:        inferProvider(rec.Message.Model),
 					Model:           rec.Message.Model,
+					ResponseModel:   rec.Message.Model,
 					StartTime:       startTS,
 					EndTime:         ts,
 					TimingEstimated: timingEst,
@@ -411,6 +450,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			}
 			if rec.Message.Model != "" {
 				call.Model = rec.Message.Model
+				call.ResponseModel = rec.Message.Model
 				call.Provider = inferProvider(rec.Message.Model)
 			}
 			if !ts.IsZero() {
@@ -509,10 +549,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 	if err := scanner.Err(); err != nil {
 		return agent.ParseResult{}, fmt.Errorf("scan claude transcript %s: %w", path, err)
 	}
-	flushTurn()
+	flushTurn(true)
 	return agent.ParseResult{
-		Turns:    turns,
-		Warnings: warnings,
+		Turns:              turns,
+		SkippedUnfinalized: skippedUnfinalized,
+		Warnings:           warnings,
 	}, nil
 }
 

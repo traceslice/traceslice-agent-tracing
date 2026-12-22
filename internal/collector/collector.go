@@ -16,6 +16,14 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/state"
 )
 
+// hookFlushRetryDelays controls bounded retries in RunHook when the host agent
+// invokes a Stop hook slightly before flushing the trailing assistant message to disk.
+var hookFlushRetryDelays = []time.Duration{
+	150 * time.Millisecond,
+	300 * time.Millisecond,
+	500 * time.Millisecond,
+}
+
 // SyncSummary summarizes one transcript sync/hook execution.
 type SyncSummary struct {
 	TranscriptPath     string
@@ -67,11 +75,38 @@ func RunHook(ctx context.Context, ad agent.TranscriptAdapter, stdin io.Reader, l
 	if err != nil {
 		return SyncSummary{}, err
 	}
-	return syncFileWithStore(ctx, ad, cfg, store, transcriptPath, false, agent.ParseOptions{
+	return runHookSyncWithRetry(ctx, ad, cfg, store, transcriptPath, agent.ParseOptions{
 		StoppedTurnID:      ev.TurnID,
 		IncludeUnfinalized: false,
 		Logger:             logger,
 	}, logger)
+}
+
+func runHookSyncWithRetry(
+	ctx context.Context,
+	ad agent.TranscriptAdapter,
+	cfg config.Config,
+	store *state.Store,
+	transcriptPath string,
+	parseOpts agent.ParseOptions,
+	logger *slog.Logger,
+) (SyncSummary, error) {
+	summary, err := syncFileWithStore(ctx, ad, cfg, store, transcriptPath, false, parseOpts, logger)
+	if err != nil || summary.Exported > 0 || summary.SkippedUnfinalized == 0 {
+		return summary, err
+	}
+	for _, delay := range hookFlushRetryDelays {
+		select {
+		case <-ctx.Done():
+			return summary, ctx.Err()
+		case <-time.After(delay):
+		}
+		summary, err = syncFileWithStore(ctx, ad, cfg, store, transcriptPath, false, parseOpts, logger)
+		if err != nil || summary.Exported > 0 || summary.SkippedUnfinalized == 0 {
+			return summary, err
+		}
+	}
+	return summary, nil
 }
 
 // SyncFile parses a transcript file, filters out already-exported turns (unless force=true),

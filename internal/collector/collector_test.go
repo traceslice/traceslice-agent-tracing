@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
 	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/state"
@@ -193,5 +194,84 @@ func TestIncrementalSyncPreservesCodexTurnNumbersAndDedup(t *testing.T) {
 		if gotNum != wantNums[i] {
 			t.Fatalf("root[%d] traceslice.metadata.codex.turn_number = %q, want %q", i, gotNum, wantNums[i])
 		}
+	}
+}
+
+func TestRunHookSyncWithRetryWaitsForClaudeTranscriptFlush(t *testing.T) {
+	origDelays := hookFlushRetryDelays
+	hookFlushRetryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 60 * time.Millisecond}
+	defer func() { hookFlushRetryDelays = origDelays }()
+
+	var mu sync.Mutex
+	var spanCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		raw, err := io.ReadAll(gz)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req collectortracepb.ExportTraceServiceRequest
+		if err := proto.Unmarshal(raw, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		for _, rs := range req.ResourceSpans {
+			for _, ss := range rs.ScopeSpans {
+				spanCount += len(ss.Spans)
+			}
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	base := time.Now().UTC().Add(-5 * time.Second)
+	userLine := `{"type":"user","uuid":"u-flush","sessionId":"sess-flush","timestamp":"` + base.Format(time.RFC3339Nano) + `","message":{"role":"user","content":"hi"}}` + "\n"
+	assistantLine := `{"type":"assistant","uuid":"a-flush","sessionId":"sess-flush","timestamp":"` + base.Add(2*time.Second).Format(time.RFC3339Nano) + `","message":{"id":"msg_flush","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"Hello!"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}}` + "\n"
+
+	tmp := t.TempDir()
+	transcriptPath := filepath.Join(tmp, "sess-flush.jsonl")
+	if err := os.WriteFile(transcriptPath, []byte(userLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Claude Code flushing the assistant line shortly after Stop hook starts.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		_, _ = f.WriteString(assistantLine)
+		_ = f.Close()
+	}()
+
+	cfg := config.Default()
+	cfg.Endpoint = srv.URL
+	cfg.APIKey = "ts_write_test"
+	store := state.OpenDir(filepath.Join(tmp, "state"))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	summary, err := runHookSyncWithRetry(context.Background(), claudecode.New(), cfg, store, transcriptPath, agent.ParseOptions{
+		IncludeUnfinalized: false,
+		Logger:             logger,
+	}, logger)
+	if err != nil {
+		t.Fatalf("runHookSyncWithRetry: %v", err)
+	}
+	if summary.Exported != 1 || summary.SkippedUnfinalized != 0 {
+		t.Fatalf("expected 1 exported finalized turn after retry, got %+v", summary)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if spanCount != 2 {
+		t.Fatalf("expected 2 spans (root AGENT + child LLM), got %d", spanCount)
 	}
 }
