@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -252,9 +253,34 @@ async function fetchSessionMessages(
       return { messages: all, apiMode: "v2", pagesFetched: pages, error: "" };
     } catch (err: any) {
       const v2Err = err instanceof Error ? err.message : String(err ?? "unknown error");
-      // Fall through to legacy v1 API if available
-      if (typeof api?.session?.messages !== "function") {
+      // Fall through to session.context or legacy v1 API if available
+      if (typeof api?.session?.context !== "function" && typeof api?.session?.messages !== "function") {
         return { messages: [], apiMode: "v2", pagesFetched: 0, error: v2Err };
+      }
+    }
+  }
+
+  if (typeof api?.session?.context === "function") {
+    const boundContext = api.session.context.bind(api.session);
+    try {
+      const res = await boundContext({ sessionID });
+      const { items } = unwrapMessagePage(res);
+      if (items.length > 0) {
+        return { messages: items, apiMode: "v2-context", pagesFetched: 1, error: "" };
+      }
+    } catch {
+      // Fallback to path-wrapped parameter shape
+    }
+    try {
+      const res = await boundContext({ path: { sessionID } });
+      const { items } = unwrapMessagePage(res);
+      if (items.length > 0) {
+        return { messages: items, apiMode: "v2-context", pagesFetched: 1, error: "" };
+      }
+    } catch (err: any) {
+      const ctxErr = err instanceof Error ? err.message : String(err ?? "unknown error");
+      if (typeof api?.session?.messages !== "function") {
+        return { messages: [], apiMode: "v2-context", pagesFetched: 0, error: ctxErr };
       }
     }
   }
@@ -369,6 +395,16 @@ function collectToolDefinitions(raw: any): Array<{ name: string; description?: s
     list = raw.prompt.tools;
   } else if (Array.isArray(raw?.tools)) {
     list = raw.tools;
+  } else if (raw?.tools && typeof raw.tools === "object" && !Array.isArray(raw.tools)) {
+    list = Object.entries(raw.tools).map(([name, def]: [string, any]) =>
+      def && typeof def === "object"
+        ? {
+            name,
+            description: def.description,
+            parameters: def.input ?? def.inputSchema ?? def.input_schema ?? def.parameters ?? def.schema,
+          }
+        : { name },
+    );
   } else if (Array.isArray(raw?.toolDefinitions)) {
     list = raw.toolDefinitions;
   } else if (Array.isArray(raw?.tool_definitions)) {
@@ -415,17 +451,24 @@ function extractContextMetadata(raw: any): {
     status = "degraded_size_limit";
   }
 
-  const toolsBytes = toolDefinitions.length > 0
-    ? Buffer.byteLength(JSON.stringify(toolDefinitions), "utf8")
-    : 0;
+  let toolsBytes = 0;
+  if (toolDefinitions.length > 0) {
+    try {
+      toolsBytes = Buffer.byteLength(JSON.stringify(toolDefinitions), "utf8");
+    } catch {
+      toolDefinitions = [];
+      status = "serialize_error";
+    }
+  }
   if (toolsBytes > MAX_TOOL_DEFS_BYTES) {
     toolDefinitions = [];
     status = "degraded_size_limit";
   }
 
-  const totalBytes =
-    (systemPrompt ? Buffer.byteLength(systemPrompt, "utf8") : 0) +
-    (toolDefinitions.length > 0 ? Buffer.byteLength(JSON.stringify(toolDefinitions), "utf8") : 0);
+  let totalBytes = systemPrompt ? Buffer.byteLength(systemPrompt, "utf8") : 0;
+  if (toolDefinitions.length > 0) {
+    totalBytes += toolsBytes;
+  }
   if (totalBytes > MAX_CONTEXT_BYTES) {
     systemPrompt = "";
     toolDefinitions = [];
@@ -496,19 +539,115 @@ async function fetchContextUsage(client: any, sessionID: string): Promise<{
   }
 }
 
-async function exportSession(client: any, directory: string, event: any): Promise<void> {
+const MAX_CACHED_CONTEXTS = 50;
+
+type CachedContext = {
+  systemPrompt: string;
+  toolDefinitions: Array<{ name: string; description?: string; parameters?: any }>;
+  status: string;
+};
+
+const sharedContextCache = new Map<string, CachedContext>();
+
+function cacheSessionContext(
+  cache: Map<string, CachedContext>,
+  sessionID: string,
+  meta: CachedContext,
+): void {
+  if (!sessionID) return;
+  if (cache.has(sessionID)) {
+    cache.delete(sessionID);
+  } else if (cache.size >= MAX_CACHED_CONTEXTS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(sessionID, meta);
+}
+
+async function resolveSessionDirectory(client: any, sessionID: string): Promise<string> {
+  const api = resolveAPI(client);
+  const getFn = api?.session?.get;
+  if (typeof getFn !== "function") return "";
+  try {
+    const res = await getFn.call(api.session, { sessionID });
+    const info = res?.data && typeof res.data === "object" ? res.data : res;
+    const candidates = [
+      info?.directory,
+      info?.location?.directory,
+      info?.cwd,
+    ];
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim() !== "") return c.trim();
+    }
+  } catch {
+    // Fail-open if session.get is unavailable or fails.
+  }
+  return "";
+}
+
+async function exportSession(
+  client: any,
+  pluginDirectory: string,
+  eventDirectory: string,
+  event: any,
+  contextCache: Map<string, CachedContext>,
+): Promise<void> {
   if (!isCompletionEvent(event)) return;
   const sessionID = extractSessionID(event);
   if (!sessionID) return;
 
+  let resolvedDir = eventDirectory;
+  if (!resolvedDir) {
+    const sessionDir = await resolveSessionDirectory(client, sessionID);
+    if (sessionDir && !matchesPluginDirectory(pluginDirectory, sessionDir)) {
+      return;
+    }
+    resolvedDir = sessionDir;
+  }
+
   const msgRes = await fetchSessionMessages(client, sessionID);
   if (!Array.isArray(msgRes.messages) || msgRes.messages.length === 0) return;
 
-  const ctxMeta = await fetchContextUsage(client, sessionID);
+  // Try-best context metadata: prefer in-memory hook cache (0ms, no experimental RPC),
+  // otherwise fall back to experimental contextUsage with timeout, and never block core export.
+  const hookedCtx = contextCache.get(sessionID) ?? sharedContextCache.get(sessionID);
+  let ctxMeta: {
+    systemPrompt: string;
+    toolDefinitions: Array<{ name: string; description?: string; parameters?: any }>;
+    status: string;
+    error: string;
+  };
+  if (hookedCtx && (hookedCtx.systemPrompt || hookedCtx.toolDefinitions.length > 0)) {
+    ctxMeta = {
+      systemPrompt: hookedCtx.systemPrompt,
+      toolDefinitions: hookedCtx.toolDefinitions,
+      status: hookedCtx.status,
+      error: "",
+    };
+  } else {
+    try {
+      ctxMeta = await fetchContextUsage(client, sessionID);
+    } catch (err: any) {
+      ctxMeta = {
+        systemPrompt: "",
+        toolDefinitions: [],
+        status: "error",
+        error: err instanceof Error ? err.message : String(err ?? "unknown error"),
+      };
+    }
+    if (hookedCtx && !ctxMeta.systemPrompt && ctxMeta.toolDefinitions.length === 0) {
+      ctxMeta = {
+        systemPrompt: hookedCtx.systemPrompt,
+        toolDefinitions: hookedCtx.toolDefinitions,
+        status: hookedCtx.status,
+        error: ctxMeta.error,
+      };
+    }
+  }
 
   const payloadObj: Record<string, any> = {
     session_id: sessionID,
-    cwd: directory || process.cwd(),
+    cwd: resolvedDir || pluginDirectory || process.cwd(),
     hook_event_name: event.type,
     messages: msgRes.messages,
     diagnostics: {
@@ -526,7 +665,16 @@ async function exportSession(client: any, directory: string, event: any): Promis
     payloadObj.tool_definitions = ctxMeta.toolDefinitions;
   }
 
-  const payload = JSON.stringify(payloadObj);
+  let payload: string;
+  try {
+    payload = JSON.stringify(payloadObj);
+  } catch (err: any) {
+    delete payloadObj.system_prompt;
+    delete payloadObj.tool_definitions;
+    payloadObj.diagnostics.context_usage_status = "serialize_error";
+    payloadObj.diagnostics.context_usage_error = err instanceof Error ? err.message : String(err ?? "serialize error");
+    payload = JSON.stringify(payloadObj);
+  }
   const child = spawn(TRACESLICE_BIN, ["hook", "opencode"], {
     stdio: ["pipe", "ignore", "ignore"],
     windowsHide: true,
@@ -541,8 +689,58 @@ export default {
   id: "traceslice-tracing",
   async setup(ctx: any) {
     const ac = new AbortController();
-    const client = ctx?.client ?? ctx?.api;
+    const client = ctx?.client ?? ctx?.api ?? ctx;
     const directory = ctx?.location?.directory ?? ctx?.directory ?? process.cwd();
+    const contextCache = new Map<string, CachedContext>();
+    let contextHookHandle: any = null;
+
+    const disposeHook = (handle: any) => {
+      try {
+        if (typeof handle?.dispose === "function") {
+          void Promise.resolve(handle.dispose()).catch(() => {});
+        } else if (typeof handle === "function") {
+          handle();
+        }
+      } catch {
+        // Ignore cleanup errors.
+      }
+    };
+
+    const sessionHook = resolveAPI(client)?.session?.hook;
+    if (typeof sessionHook === "function") {
+      // Register try-best in background so slow/unsupported hook APIs never block setup or event subscription.
+      void (async () => {
+        try {
+          const handle = await sessionHook.call(
+            resolveAPI(client).session,
+            "context",
+            (hookCtx: any) => {
+              try {
+                const sid = hookCtx?.sessionID ?? hookCtx?.sessionId ?? "";
+                if (!sid) return;
+                const extracted = extractContextMetadata({
+                  system: hookCtx?.system,
+                  tools: hookCtx?.tools,
+                });
+                if (extracted.systemPrompt || extracted.toolDefinitions.length > 0 || extracted.status === "degraded_size_limit") {
+                  cacheSessionContext(contextCache, sid, extracted);
+                  cacheSessionContext(sharedContextCache, sid, extracted);
+                }
+              } catch {
+                // Fail-open: never interrupt OpenCode execution.
+              }
+            },
+          );
+          if (ac.signal.aborted) {
+            disposeHook(handle);
+          } else {
+            contextHookHandle = handle;
+          }
+        } catch {
+          // Ignore if session.hook("context") is unsupported.
+        }
+      })();
+    }
 
     const subscribe = ctx?.event?.subscribe ?? ctx?.client?.event?.subscribe;
     if (typeof subscribe === "function") {
@@ -564,7 +762,7 @@ export default {
               if (!isCompletionEvent(ev)) {
                 continue;
               }
-              void exportSession(client, eventDir || directory, ev).catch(() => {});
+              void exportSession(client, directory, eventDir, ev, contextCache).catch(() => {});
             } catch {
               // Fail-open: never interrupt OpenCode execution.
             }
@@ -577,6 +775,8 @@ export default {
 
     return () => {
       ac.abort();
+      disposeHook(contextHookHandle);
+      contextHookHandle = null;
     };
   },
 };
@@ -634,16 +834,16 @@ type hookDiagnostics struct {
 }
 
 type hookPayload struct {
-	SessionID       string              `json:"session_id"`
-	CWD             string              `json:"cwd"`
-	HookEventName   string              `json:"hook_event_name"`
-	TranscriptPath  string              `json:"transcript_path"`
-	Messages        []sessionMessage    `json:"messages"`
-	Data            []sessionMessage    `json:"data,omitempty"`
-	SystemPrompt    string              `json:"system_prompt,omitempty"`
-	ToolDefinitions []ir.ToolDefinition `json:"tool_definitions,omitempty"`
-	ContextUsage    json.RawMessage     `json:"context_usage,omitempty"`
-	Diagnostics     *hookDiagnostics    `json:"diagnostics,omitempty"`
+	SessionID       string           `json:"session_id"`
+	CWD             string           `json:"cwd"`
+	HookEventName   string           `json:"hook_event_name"`
+	TranscriptPath  string           `json:"transcript_path"`
+	Messages        []sessionMessage `json:"messages"`
+	Data            []sessionMessage `json:"data,omitempty"`
+	SystemPrompt    json.RawMessage  `json:"system_prompt,omitempty"`
+	ToolDefinitions json.RawMessage  `json:"tool_definitions,omitempty"`
+	ContextUsage    json.RawMessage  `json:"context_usage,omitempty"`
+	Diagnostics     *hookDiagnostics `json:"diagnostics,omitempty"`
 }
 
 // ParseHookStdin decodes the OpenCode plugin payload and persists any inline session snapshot
@@ -835,19 +1035,23 @@ type messagePart struct {
 }
 
 type toolState struct {
-	Status        string         `json:"status,omitempty"`
-	Input         any            `json:"input,omitempty"`
-	Output        any            `json:"output,omitempty"`
-	Error         any            `json:"error,omitempty"`
-	Time          *toolStateTime `json:"time,omitempty"`
-	DurationMs    float64        `json:"durationMs,omitempty"`
-	DurationMsSnk float64        `json:"duration_ms,omitempty"`
-	Duration      float64        `json:"duration,omitempty"`
+	Status        string          `json:"status,omitempty"`
+	Input         any             `json:"input,omitempty"`
+	Output        any             `json:"output,omitempty"`
+	Content       json.RawMessage `json:"content,omitempty"`
+	Error         any             `json:"error,omitempty"`
+	Time          *toolStateTime  `json:"time,omitempty"`
+	DurationMs    float64         `json:"durationMs,omitempty"`
+	DurationMsSnk float64         `json:"duration_ms,omitempty"`
+	Duration      float64         `json:"duration,omitempty"`
 }
 
 type toolStateTime struct {
-	Start json.RawMessage `json:"start,omitempty"`
-	End   json.RawMessage `json:"end,omitempty"`
+	Start     json.RawMessage `json:"start,omitempty"`
+	End       json.RawMessage `json:"end,omitempty"`
+	Created   json.RawMessage `json:"created,omitempty"`
+	Ran       json.RawMessage `json:"ran,omitempty"`
+	Completed json.RawMessage `json:"completed,omitempty"`
 }
 
 type normalizedMessage struct {
@@ -1445,8 +1649,26 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 }
 
 func resolveContextMetadata(w *hookPayload, opts agent.ParseOptions) (string, []ir.ToolDefinition) {
-	sysPrompt := strings.TrimSpace(w.SystemPrompt)
-	toolDefs := w.ToolDefinitions
+	var sysPrompt string
+	if len(w.SystemPrompt) > 0 && string(bytes.TrimSpace(w.SystemPrompt)) != "null" {
+		if err := json.Unmarshal(w.SystemPrompt, &sysPrompt); err != nil {
+			if opts.Logger != nil {
+				opts.Logger.Warn("opencode system_prompt malformed; degrading gracefully", "err", err)
+			}
+			sysPrompt = ""
+		}
+		sysPrompt = strings.TrimSpace(sysPrompt)
+	}
+
+	var toolDefs []ir.ToolDefinition
+	if len(w.ToolDefinitions) > 0 && string(bytes.TrimSpace(w.ToolDefinitions)) != "null" {
+		if err := json.Unmarshal(w.ToolDefinitions, &toolDefs); err != nil {
+			if opts.Logger != nil {
+				opts.Logger.Warn("opencode tool_definitions malformed; degrading gracefully", "err", err)
+			}
+			toolDefs = nil
+		}
+	}
 
 	if sysPrompt == "" && len(toolDefs) == 0 && len(w.ContextUsage) > 0 {
 		pSys, pTools, ok := parseRawContextUsage(w.ContextUsage)
@@ -1670,12 +1892,35 @@ func extractPartText(p messagePart) string {
 		return p.Text
 	}
 	if len(p.Content) > 0 {
-		var s string
-		if json.Unmarshal(p.Content, &s) == nil {
-			return s
-		}
+		return extractRawContentText(p.Content)
 	}
 	return ""
+}
+
+func extractRawContentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil && len(blocks) > 0 {
+		var parts []string
+		for _, b := range blocks {
+			if b.Text != "" {
+				parts = append(parts, b.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func extractReasoningText(p messagePart) string {
@@ -1718,9 +1963,15 @@ func extractToolIO(p messagePart, fallbackStart, fallbackEnd time.Time) (output,
 	if p.State != nil {
 		status = strings.ToLower(strings.TrimSpace(p.State.Status))
 		output = stringifyValue(p.State.Output)
+		if output == "" && len(p.State.Content) > 0 {
+			output = extractRawContentText(p.State.Content)
+		}
 		errMsg = stringifyValue(p.State.Error)
 		stateTime = p.State.Time
-		durMs = firstPositiveFloat(p.State.DurationMs, p.State.DurationMsSnk, p.State.Duration)
+		if stateTime == nil {
+			stateTime = p.Time
+		}
+		durMs = firstPositiveFloat(p.State.DurationMs, p.State.DurationMsSnk, p.State.Duration, p.DurationMs, p.DurationMsSnk, p.Duration)
 	} else {
 		status = strings.ToLower(strings.TrimSpace(p.Status))
 		if p.Output != nil {
@@ -1751,8 +2002,14 @@ func extractToolIO(p messagePart, fallbackStart, fallbackEnd time.Time) (output,
 	if stateTime != nil {
 		if ts := parseFlexTime(stateTime.Start); !ts.IsZero() {
 			tStart = ts
+		} else if ts := parseFlexTime(stateTime.Ran); !ts.IsZero() {
+			tStart = ts
+		} else if ts := parseFlexTime(stateTime.Created); !ts.IsZero() {
+			tStart = ts
 		}
 		if te := parseFlexTime(stateTime.End); !te.IsZero() {
+			tEnd = te
+		} else if te := parseFlexTime(stateTime.Completed); !te.IsZero() {
 			tEnd = te
 		} else if dur > 0 && !tStart.IsZero() {
 			tEnd = tStart.Add(dur)

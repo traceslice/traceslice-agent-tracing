@@ -756,6 +756,118 @@ const timeoutPayload = filesAfterTimeout
 assert.ok(timeoutPayload, "missing ses_timeout payload");
 assert.equal(timeoutPayload.messages.length, 2);
 assert.equal(timeoutPayload.diagnostics.context_usage_status, "timeout");
+
+// 3. Test real OpenCode v2.6+ server plugin ctx shape (API directly on ctx, using ctx.session.context + session.hook("context"))
+// Also verifies that when session.hook("context") already cached metadata, a hanging experimental.session.contextUsage does NOT block export.
+let contextHookFn = null;
+let hookDisposed = false;
+const tV26Start = Date.now();
+const cleanup3 = await plugin.setup({
+  location: { directory: "/projects/my-repo" },
+  event: {
+    subscribe() {
+      return (async function* () {
+        if (contextHookFn) {
+          contextHookFn({
+            sessionID: "ses_v26_ctx",
+            system: [{ text: "You are OpenCode v2.6." }, { text: "Follow project rules." }],
+            tools: {
+              shell: {
+                description: "Run shell command",
+                input: { type: "object", properties: { command: { type: "string" } } },
+              },
+              read: {
+                description: "Read file",
+                input: { type: "object", properties: { path: { type: "string" } } },
+              },
+            },
+          });
+        }
+        yield {
+          type: "session.execution.succeeded",
+          location: { directory: "/projects/my-repo" },
+          data: { sessionID: "ses_v26_ctx" },
+        };
+      })();
+    },
+  },
+  session: {
+    async hook(name, fn) {
+      if (name === "context") {
+        contextHookFn = fn;
+      }
+      return { dispose() { hookDisposed = true; } };
+    },
+    async context(params) {
+      assert.equal(params.sessionID, "ses_v26_ctx");
+      return [
+        { id: "msg_u1", type: "user", text: "hi", time: { created: 1798025663861 } },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { id: "deepseek-flash", providerID: "deepseek" },
+          finish: "stop",
+          time: { created: 1798025663867, completed: 1798025664942 },
+          content: [{ type: "text", text: "Hello!" }],
+        },
+      ];
+    },
+  },
+  experimental: {
+    session: {
+      contextUsage() {
+        return new Promise(() => {}); // hangs forever - must NOT be awaited when hook cache is populated
+      },
+    },
+  },
+});
+
+const filesAfterV26 = await waitForFiles(4);
+cleanup3();
+const v26Elapsed = Date.now() - tV26Start;
+assert.ok(v26Elapsed < 1500, "cached hook context must bypass slow experimental contextUsage, got " + v26Elapsed + "ms");
+assert.equal(hookDisposed, true, "context hook must be disposed on cleanup");
+const v26Payload = filesAfterV26
+  .map(f => JSON.parse(fs.readFileSync(path.join(captureDir, f), "utf8")))
+  .find(p => p.session_id === "ses_v26_ctx");
+assert.ok(v26Payload, "missing ses_v26_ctx payload");
+assert.equal(v26Payload.messages.length, 2);
+assert.equal(v26Payload.diagnostics.api_mode, "v2-context");
+assert.equal(v26Payload.diagnostics.context_usage_status, "ok");
+assert.equal(v26Payload.system_prompt, "You are OpenCode v2.6.\n\nFollow project rules.");
+assert.equal(v26Payload.tool_definitions.length, 2);
+assert.equal(v26Payload.tool_definitions[0].name, "shell");
+assert.deepEqual(v26Payload.tool_definitions[0].parameters, { type: "object", properties: { command: { type: "string" } } });
+
+// 4. Test OpenCode App multi-location scenario: event has NO directory field;
+// wrong-directory plugin instance must skip via session.get().directory so only the owning instance exports.
+let wrongDirContextCalls = 0;
+const cleanup4Wrong = await plugin.setup({
+  location: { directory: "/Users/me" },
+  event: {
+    subscribe() {
+      return (async function* () {
+        yield { type: "session.execution.succeeded", data: { sessionID: "ses_app_multi" } };
+      })();
+    },
+  },
+  session: {
+    async get() {
+      return { id: "ses_app_multi", directory: "/projects/my-repo" };
+    },
+    async context() {
+      wrongDirContextCalls++;
+      return [
+        { id: "u1", type: "user", text: "hi" },
+        { id: "a1", type: "assistant", finish: "stop", content: [{ type: "text", text: "ok" }] },
+      ];
+    },
+  },
+});
+
+await new Promise((r) => setTimeout(r, 150));
+cleanup4Wrong();
+assert.equal(wrongDirContextCalls, 0, "wrong-directory instance must skip export when session.get().directory mismatches");
 `
 	harnessPath := filepath.Join(tmp, "harness.mjs")
 	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
@@ -767,5 +879,106 @@ assert.equal(timeoutPayload.diagnostics.context_usage_status, "timeout");
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node plugin runtime harness failed: %v\noutput:\n%s", err, string(out))
+	}
+}
+
+func TestOpenCodeV26ToolTimingAndStateContent(t *testing.T) {
+	snapDir := t.TempDir()
+	ad := &Adapter{SnapshotDir: snapDir}
+
+	payload := `{
+		"session_id": "ses_v26_timing",
+		"cwd": "/repo/project",
+		"hook_event_name": "session.execution.succeeded",
+		"messages": [
+			{
+				"id": "msg_u1",
+				"type": "user",
+				"text": "list files",
+				"time": {"created": 1798026151100}
+			},
+			{
+				"id": "msg_a1",
+				"type": "assistant",
+				"model": {"id": "deepseek-flash", "providerID": "deepseek"},
+				"finish": "tool-calls",
+				"time": {"created": 1798026151142, "firstToken": 1798026151834, "streamed": 1798026152162, "completed": 1798026152202},
+				"content": [
+					{
+						"type": "tool",
+						"id": "call_shell_1",
+						"name": "shell",
+						"time": {"created": 1798026151937, "ran": 1798026152159, "completed": 1798026152193},
+						"state": {
+							"status": "completed",
+							"input": {"command": "ls"},
+							"content": [{"type": "text", "text": "README.md\ngo.mod"}]
+						}
+					}
+				]
+			},
+			{
+				"id": "msg_a2",
+				"type": "assistant",
+				"model": {"id": "deepseek-flash", "providerID": "deepseek"},
+				"finish": "stop",
+				"time": {"created": 1798026152210, "completed": 1798026152500},
+				"content": [{"type": "text", "text": "Done"}]
+			}
+		]
+	}`
+
+	ev, err := ad.ParseHookStdin([]byte(payload))
+	if err != nil {
+		t.Fatalf("ParseHookStdin: %v", err)
+	}
+	res, err := ad.ParseTranscriptWithOptions(ev.TranscriptPath, agent.ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions: %v", err)
+	}
+	if len(res.Turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(res.Turns))
+	}
+	if len(res.Turns[0].ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(res.Turns[0].ToolCalls))
+	}
+	tc := res.Turns[0].ToolCalls[0]
+	if gotDur := tc.EndTime.Sub(tc.StartTime); gotDur != 34*time.Millisecond {
+		t.Fatalf("tool duration = %v, want 34ms (ran->completed)", gotDur)
+	}
+	if tc.Result != "README.md\ngo.mod" {
+		t.Fatalf("tool result = %q, want %q", tc.Result, "README.md\ngo.mod")
+	}
+}
+
+func TestMalformedContextMetadataDoesNotBlockExport(t *testing.T) {
+	snapDir := t.TempDir()
+	ad := &Adapter{SnapshotDir: snapDir}
+
+	payload := `{
+		"session_id": "ses_malformed_ctx",
+		"cwd": "/repo/project",
+		"hook_event_name": "session.execution.succeeded",
+		"system_prompt": {"unexpected": "object"},
+		"tool_definitions": "not-an-array",
+		"messages": [
+			{"id": "u1", "type": "user", "text": "hello", "time": {"created": 1798026151100}},
+			{"id": "a1", "type": "assistant", "finish": "stop", "time": {"created": 1798026151150, "completed": 1798026151500}, "content": [{"type": "text", "text": "hi"}]}
+		]
+	}`
+
+	ev, err := ad.ParseHookStdin([]byte(payload))
+	if err != nil {
+		t.Fatalf("ParseHookStdin should not fail on malformed optional context metadata: %v", err)
+	}
+	res, err := ad.ParseTranscriptWithOptions(ev.TranscriptPath, agent.ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions should not fail on malformed optional context metadata: %v", err)
+	}
+	if len(res.Turns) != 1 || res.Turns[0].FinalOutput != "hi" {
+		t.Fatalf("expected 1 normal turn despite malformed context metadata, got %+v", res.Turns)
+	}
+	if res.Turns[0].SystemPrompt != "" || len(res.Turns[0].ToolDefinitions) != 0 {
+		t.Fatalf("expected malformed context metadata to degrade to empty, got sys=%q tools=%d", res.Turns[0].SystemPrompt, len(res.Turns[0].ToolDefinitions))
 	}
 }
