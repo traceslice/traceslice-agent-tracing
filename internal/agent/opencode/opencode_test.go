@@ -33,8 +33,12 @@ func TestInstallCheckUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"/usr/local/bin/traceslice-agent-tracing"`) {
-		t.Fatalf("plugin missing binary path:\n%s", string(data))
+	content := string(data)
+	if !strings.Contains(content, `"/usr/local/bin/traceslice-agent-tracing"`) {
+		t.Fatalf("plugin missing binary path:\n%s", content)
+	}
+	if !strings.Contains(content, `id: "traceslice-tracing"`) || !strings.Contains(content, `async setup(ctx: any)`) {
+		t.Fatalf("plugin missing OpenCode v2 default definition (id + setup):\n%s", content)
 	}
 
 	if err := ad.Uninstall(opts); err != nil {

@@ -93,17 +93,44 @@ import { spawn } from "node:child_process";
 
 const TRACESLICE_BIN = %s;
 
+const COMPLETION_EVENTS = new Set([
+  "session.idle",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+]);
+
+function extractSessionID(event: any): string {
+  return (
+    event?.sessionID ??
+    event?.sessionId ??
+    event?.properties?.sessionID ??
+    event?.properties?.sessionId ??
+    ""
+  );
+}
+
+function isCompletionEvent(event: any): boolean {
+  if (!event || typeof event.type !== "string") return false;
+  if (COMPLETION_EVENTS.has(event.type)) return true;
+  if (event.type === "session.status") {
+    const st = event?.properties?.status?.type ?? event?.status?.type ?? "";
+    return st === "idle";
+  }
+  return false;
+}
+
 async function fetchSessionMessages(client: any, sessionID: string): Promise<any[]> {
   if (!client?.session?.messages) return [];
   try {
-    const res = await client.session.messages({ path: { id: sessionID } });
+    const res = await client.session.messages({ sessionID });
     const data = res?.data ?? res;
     if (Array.isArray(data)) return data;
   } catch {
-    // Fallback to SDK v2 parameter shape
+    // Fallback to SDK v1 parameter shape
   }
   try {
-    const res = await client.session.messages({ sessionID });
+    const res = await client.session.messages({ path: { id: sessionID } });
     const data = res?.data ?? res;
     if (Array.isArray(data)) return data;
   } catch {
@@ -112,37 +139,64 @@ async function fetchSessionMessages(client: any, sessionID: string): Promise<any
   return [];
 }
 
-export const TraceSliceTracingPlugin = async ({ client, directory }: any) => {
-  return {
-    event: async ({ event }: any) => {
-      try {
-        if (event?.type !== "session.idle") return;
-        const sessionID = event?.properties?.sessionID ?? event?.properties?.sessionId ?? "";
-        if (!sessionID) return;
-        const messages = await fetchSessionMessages(client, sessionID);
-        if (!Array.isArray(messages) || messages.length === 0) return;
-        const payload = JSON.stringify({
-          session_id: sessionID,
-          cwd: directory ?? process.cwd(),
-          hook_event_name: "session.idle",
-          messages,
-        });
-        const child = spawn(TRACESLICE_BIN, ["hook", "opencode"], {
-          stdio: ["pipe", "ignore", "ignore"],
-          windowsHide: true,
-        });
-        child.on("error", () => {});
-        child.stdin?.on("error", () => {});
-        child.stdin?.end(payload);
-        child.unref();
-      } catch {
-        // Fail-open: never interrupt OpenCode execution.
-      }
-    },
-  };
-};
+async function exportSession(client: any, directory: string, event: any): Promise<void> {
+  if (!isCompletionEvent(event)) return;
+  const sessionID = extractSessionID(event);
+  if (!sessionID) return;
+  const messages = await fetchSessionMessages(client, sessionID);
+  if (!Array.isArray(messages) || messages.length === 0) return;
+  const payload = JSON.stringify({
+    session_id: sessionID,
+    cwd: directory || process.cwd(),
+    hook_event_name: event.type,
+    messages,
+  });
+  const child = spawn(TRACESLICE_BIN, ["hook", "opencode"], {
+    stdio: ["pipe", "ignore", "ignore"],
+    windowsHide: true,
+  });
+  child.on("error", () => {});
+  child.stdin?.on("error", () => {});
+  child.stdin?.end(payload);
+  child.unref();
+}
 
-export default TraceSliceTracingPlugin;
+export default {
+  id: "traceslice-tracing",
+  async setup(ctx: any) {
+    const ac = new AbortController();
+    const client = ctx?.client;
+    const directory = ctx?.location?.directory ?? ctx?.directory ?? process.cwd();
+
+    const subscribe = ctx?.event?.subscribe ?? ctx?.client?.event?.subscribe;
+    if (typeof subscribe === "function") {
+      void (async () => {
+        try {
+          const stream = await subscribe.call(
+            ctx?.event?.subscribe ? ctx.event : ctx.client.event,
+            { signal: ac.signal },
+          );
+          const iterable = stream?.stream ?? stream;
+          if (!iterable || typeof iterable[Symbol.asyncIterator] !== "function") return;
+          for await (const raw of iterable) {
+            try {
+              const ev = raw?.payload ?? raw;
+              await exportSession(client, directory, ev);
+            } catch {
+              // Fail-open: never interrupt OpenCode execution.
+            }
+          }
+        } catch {
+          // Ignore abort / stream errors.
+        }
+      })();
+    }
+
+    return () => {
+      ac.abort();
+    };
+  },
+};
 `, agent.ManagedBridgeMarker(AgentName), agent.FormatJSStringLiteral(binaryPath))
 }
 
