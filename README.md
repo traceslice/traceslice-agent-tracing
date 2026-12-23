@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Grok Build** (formerly Cursor), **Antigravity**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Code CLI (`kimi`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
 
 ## Why?
 
@@ -130,6 +130,9 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 | Supported | **DeepSeek Harness** (`dsh`) | Native runtime OTel plugin (`@loongsuite/dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
 | Supported | **Grok Build** (`grok-build`, formerly Cursor) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop` via `~/.cursor/hooks.json`) + transcript merge (`hook-transcript`) |
+| Supported | **Kimi Code CLI** (`kimi`) | `Stop` Hook in `~/.kimi-code/config.toml` + `wire.jsonl` event stream (`hook-transcript`) |
+| Supported | **Pi** (`pi`) | Managed TS extension (`~/.pi/agent/extensions/traceslice-tracing.ts`) + tree-structured `session.jsonl` (`hook-transcript`) |
+| Supported | **OpenCode** (`opencode`) | Managed TS plugin (`~/.config/opencode/plugins/traceslice-tracing.ts`) on `session.idle` + session snapshot (`hook-transcript`) |
 | Supported | **WorkBuddy** (`workbuddy`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **Qoder CN** (`qoder-cn`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **ZCode** (`zcode`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |

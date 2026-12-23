@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing**（`traceslice-agent-tracing`）是一个轻量的 Go 单二进制本地轨迹采集器，用于采集各类 AI 编程与办公 Agent 的本地执行轨迹，并以标准 **OpenTelemetry（OTLP）GenAI** 语义规范上报至 [TraceSlice](https://github.com/traceslice)（或任意兼容 OTLP 的后端）。
 
-> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness（`dsh`）**、**Grok Build**（原 Cursor）、**Antigravity**、**WorkBuddy**、**Qoder CN** 与 **ZCode**。
+> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness（`dsh`）**、**Grok Build**（原 Cursor）、**Antigravity**、**Kimi Code CLI（`kimi`）**、**Pi（`pi`）**、**OpenCode（`opencode`）**、**WorkBuddy**、**Qoder CN** 与 **ZCode**。
 
 ## 为什么做这个工具？
 
@@ -130,6 +130,9 @@ irm https://traceslice.com/install.ps1 | iex
 | 已支持 | **DeepSeek Harness**（`dsh`） | 运行时原生 OTel 插件（通过 `cordis.patch.yml` 配置 `@loongsuite/dsh-plugin`，`native-otel`） |
 | 已支持 | **Antigravity**（`antigravity`） | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl`（`hook-transcript`） |
 | 已支持 | **Grok Build**（`grok-build`，原 Cursor） | 多 Hook 事件缓冲（通过 `~/.cursor/hooks.json` 注册 `beforeSubmitPrompt`/`after*`/`stop`）+ 轨迹合并（`hook-transcript`） |
+| 已支持 | **Kimi Code CLI**（`kimi`） | `~/.kimi-code/config.toml` `Stop` Hook + `wire.jsonl` 事件流（`hook-transcript`） |
+| 已支持 | **Pi**（`pi`） | 托管 TS 扩展（`~/.pi/agent/extensions/traceslice-tracing.ts`）+ 树状 `session.jsonl`（`hook-transcript`） |
+| 已支持 | **OpenCode**（`opencode`） | 托管 TS 插件（`~/.config/opencode/plugins/traceslice-tracing.ts`）监听 `session.idle` + 会话快照（`hook-transcript`） |
 | 已支持 | **WorkBuddy**（`workbuddy`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 已支持 | **Qoder CN**（`qoder-cn`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 已支持 | **ZCode**（`zcode`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |

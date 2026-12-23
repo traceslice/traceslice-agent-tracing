@@ -17,6 +17,9 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dsh"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/grokbuild"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/kimi"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/pi"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
@@ -34,6 +37,9 @@ func main() {
 		codex.New(),
 		dsh.New(),
 		grokbuild.New(),
+		kimi.New(),
+		opencode.New(),
+		pi.New(),
 		qodercn.New(),
 		workbuddy.New(),
 		zcode.New(),
