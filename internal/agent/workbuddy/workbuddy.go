@@ -26,6 +26,7 @@ const (
 // CodeBuddy/Responses-style JSONL format and Claude-compatible JSONL transcripts.
 type Adapter struct {
 	*claudecompat.Adapter
+	homeDir string
 }
 
 // New returns a Tencent WorkBuddy adapter.
@@ -43,6 +44,7 @@ func NewWithHome(homeDir string) *Adapter {
 			SearchSubdirs:  []string{"projects", "sessions", "transcripts"},
 			HomeDir:        homeDir,
 		}),
+		homeDir: homeDir,
 	}
 }
 
@@ -62,9 +64,19 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		return agent.ParseResult{}, fmt.Errorf("open workbuddy transcript %s: %w", path, err)
 	}
 	if isClaude {
-		return a.Adapter.ParseTranscriptWithOptions(path, opts)
+		res, err := a.Adapter.ParseTranscriptWithOptions(path, opts)
+		if err != nil {
+			return agent.ParseResult{}, err
+		}
+		a.enrichToolTimingsFromLogs(path, res.Turns)
+		return res, nil
 	}
-	return parseNativeTranscript(path, opts)
+	res, err := parseNativeTranscript(path, opts)
+	if err != nil {
+		return agent.ParseResult{}, err
+	}
+	a.enrichToolTimingsFromLogs(path, res.Turns)
+	return res, nil
 }
 
 func isClaudeCompatTranscript(path string) (bool, error) {
@@ -855,4 +867,182 @@ func appendCappedHistory(history []ir.Message, msg ir.Message) []ir.Message {
 		history = history[1:]
 	}
 	return history
+}
+
+// --- WorkBuddy log-based per-tool timing enrichment ---
+
+type wbToolCompletedEvent struct {
+	EventID        string `json:"event_id"`
+	EventName      string `json:"event_name"`
+	CallID         string `json:"call_id"`
+	ConversationID string `json:"conversation_id"`
+	DurationMs     *int64 `json:"duration_ms"`
+}
+
+type wbToolTiming struct {
+	start time.Time
+	end   time.Time
+}
+
+func (a *Adapter) enrichToolTimingsFromLogs(transcriptPath string, turns []ir.Turn) {
+	needed := map[string]struct{}{}
+	dates := map[string]struct{}{}
+	var sessionID, cwdBase string
+	for i := range turns {
+		if sessionID == "" && turns[i].SessionID != "" {
+			sessionID = turns[i].SessionID
+		}
+		if cwdBase == "" && turns[i].CWD != "" {
+			cwdBase = filepath.Base(turns[i].CWD)
+		}
+		for _, ts := range []time.Time{turns[i].StartTime, turns[i].EndTime} {
+			if !ts.IsZero() {
+				dates[ts.In(time.Local).Format("2006-01-02")] = struct{}{}
+				dates[ts.UTC().Format("2006-01-02")] = struct{}{}
+			}
+		}
+		for j := range turns[i].ToolCalls {
+			if cid := turns[i].ToolCalls[j].CallID; cid != "" {
+				needed[cid] = struct{}{}
+			}
+		}
+	}
+	if len(needed) == 0 || len(dates) == 0 {
+		return
+	}
+
+	logFiles := a.findWorkBuddyLogFiles(transcriptPath, dates, cwdBase)
+	if len(logFiles) == 0 {
+		return
+	}
+
+	timings := map[string]wbToolTiming{}
+	for _, lf := range logFiles {
+		readWorkBuddyToolTimings(lf, sessionID, needed, timings)
+		if len(timings) >= len(needed) {
+			break
+		}
+	}
+	if len(timings) == 0 {
+		return
+	}
+
+	for i := range turns {
+		for j := range turns[i].ToolCalls {
+			tc := &turns[i].ToolCalls[j]
+			tm, ok := timings[tc.CallID]
+			if !ok || tm.start.IsZero() || tm.end.IsZero() || tm.end.Before(tm.start) {
+				continue
+			}
+			tc.StartTime = tm.start
+			tc.EndTime = tm.end
+			if !turns[i].StartTime.IsZero() && tc.StartTime.Before(turns[i].StartTime) {
+				turns[i].StartTime = tc.StartTime
+			}
+			if !turns[i].EndTime.IsZero() && tc.EndTime.After(turns[i].EndTime) {
+				turns[i].EndTime = tc.EndTime
+			}
+		}
+	}
+}
+
+func (a *Adapter) findWorkBuddyLogFiles(transcriptPath string, dates map[string]struct{}, cwdBase string) []string {
+	var roots []string
+	// If transcript lives under <root>/projects/<slug>/<session>.jsonl, check <root> first.
+	projDir := filepath.Dir(transcriptPath)
+	projectsParent := filepath.Dir(projDir)
+	if filepath.Base(projectsParent) == "projects" {
+		roots = append(roots, filepath.Dir(projectsParent))
+	}
+
+	home := a.homeDir
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home != "" {
+		defaultRoot := filepath.Join(home, ".workbuddy")
+		if len(roots) == 0 || roots[0] != defaultRoot {
+			roots = append(roots, defaultRoot)
+		}
+	}
+
+	var prioritized, others []string
+	seen := map[string]bool{}
+	for _, root := range roots {
+		for d := range dates {
+			pattern := filepath.Join(root, "logs", d, "*.log")
+			matches, err := filepath.Glob(pattern)
+			if err != nil {
+				continue
+			}
+			for _, m := range matches {
+				if seen[m] {
+					continue
+				}
+				seen[m] = true
+				base := filepath.Base(m)
+				if cwdBase != "" && strings.HasPrefix(base, cwdBase+"__") {
+					prioritized = append(prioritized, m)
+				} else if strings.HasPrefix(base, "workbuddyMainThread__") {
+					continue
+				} else {
+					others = append(others, m)
+				}
+			}
+		}
+	}
+	return append(prioritized, others...)
+}
+
+func readWorkBuddyToolTimings(path, sessionID string, needed map[string]struct{}, out map[string]wbToolTiming) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.Contains(line, `"tool.call.completed"`) {
+			continue
+		}
+		idx := strings.IndexByte(line, '{')
+		if idx < 0 {
+			continue
+		}
+		var ev wbToolCompletedEvent
+		if err := json.Unmarshal([]byte(line[idx:]), &ev); err != nil {
+			continue
+		}
+		if ev.EventName != "tool.call.completed" || ev.CallID == "" || ev.DurationMs == nil || *ev.DurationMs < 0 {
+			continue
+		}
+		if _, ok := needed[ev.CallID]; !ok {
+			continue
+		}
+		if sessionID != "" && ev.ConversationID != "" && ev.ConversationID != sessionID {
+			continue
+		}
+		endTS, ok := parseUUIDv7Time(ev.EventID)
+		if !ok {
+			continue
+		}
+		startTS := endTS.Add(-time.Duration(*ev.DurationMs) * time.Millisecond)
+		out[ev.CallID] = wbToolTiming{start: startTS, end: endTS}
+	}
+}
+
+// parseUUIDv7Time extracts the 48-bit Unix millisecond timestamp from a UUIDv7 string.
+func parseUUIDv7Time(id string) (time.Time, bool) {
+	hex := strings.ReplaceAll(strings.TrimSpace(id), "-", "")
+	if len(hex) != 32 || hex[12] != '7' {
+		return time.Time{}, false
+	}
+	ms, err := strconv.ParseUint(hex[:12], 16, 64)
+	if err != nil || ms == 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(int64(ms)).UTC(), true
 }

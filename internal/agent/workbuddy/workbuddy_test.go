@@ -118,3 +118,53 @@ func TestParseNativeWorkBuddyUnfinalizedTurnSkippedInHookMode(t *testing.T) {
 		t.Fatalf("expected 1 turn in sync mode, got %d", len(syncTurns))
 	}
 }
+
+func TestWorkBuddyEnrichToolTimingsFromLogs(t *testing.T) {
+	home := t.TempDir()
+	sessionID := "b06f1430-9f2e-4e82-ab12-b9f754d0ca96"
+	tp := filepath.Join(home, ".workbuddy", "projects", "Users-test-repo", sessionID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(tp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate batched flush (+223ms) and inverted timestamp (result 1797953800634 < call 1797953800657 -> 0ns).
+	transcript := strings.Join([]string{
+		`{"id":"u1","timestamp":1797953795111,"type":"message","role":"user","content":[{"type":"input_text","text":"<user_query>inspect</user_query>"}],"sessionId":"` + sessionID + `","cwd":"/Users/test/repo"}`,
+		`{"id":"fc1","timestamp":1797953797757,"type":"function_call","callId":"call-read-1","name":"Read","arguments":"{\"file_path\":\"README.md\"}","providerData":{"messageId":"m1","stepSeq":1,"model":"hy4-flash-free"},"sessionId":"` + sessionID + `","cwd":"/Users/test/repo"}`,
+		`{"id":"fc2","timestamp":1797953800657,"type":"function_call","callId":"call-read-2","name":"Read","arguments":"{\"file_path\":\"main.go\"}","providerData":{"messageId":"m1","stepSeq":1,"model":"hy4-flash-free"},"sessionId":"` + sessionID + `","cwd":"/Users/test/repo"}`,
+		`{"id":"fr1","timestamp":1797953797980,"type":"function_call_result","callId":"call-read-1","name":"Read","status":"completed","output":{"type":"text","text":"ok"},"sessionId":"` + sessionID + `","cwd":"/Users/test/repo"}`,
+		`{"id":"fr2","timestamp":1797953800634,"type":"function_call_result","callId":"call-read-2","name":"Read","status":"completed","output":{"type":"text","text":"ok"},"sessionId":"` + sessionID + `","cwd":"/Users/test/repo"}`,
+		`{"id":"a1","timestamp":1797953809126,"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}],"providerData":{"messageId":"m2","stepSeq":2,"model":"hy4-flash-free"},"sessionId":"` + sessionID + `","cwd":"/Users/test/repo"}`,
+		`{"id":"term","timestamp":1797953810297,"type":"acp-terminal-state","stopReason":"end_turn","sessionId":"` + sessionID + `"}`,
+	}, "\n")
+	if err := os.WriteFile(tp, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logDate := time.UnixMilli(1797953795111).UTC().Format("2006-01-02")
+	logPath := filepath.Join(home, ".workbuddy", "logs", logDate, "repo__abc123.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logLines := strings.Join([]string{
+		`[12/22/2026, 11:36:37 PM.751] [Info] [pid=1] {"tool_name":"Read","event_id":"01a29e65-be77-74ae-a40f-b8824f7a846e","event_name":"tool.call.completed","duration_ms":25,"conversation_id":"` + sessionID + `","call_id":"call-read-1"}`,
+		`[12/22/2026, 11:36:40 PM.633] [Info] [pid=1] {"tool_name":"Read","event_id":"01a29e65-c9b9-7ccd-9bf0-0df1fdd1783e","event_name":"tool.call.completed","duration_ms":10,"conversation_id":"` + sessionID + `","call_id":"call-read-2"}`,
+	}, "\n")
+	if err := os.WriteFile(logPath, []byte(logLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := NewWithHome(home).ParseTranscript(tp)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 1 || len(turns[0].ToolCalls) != 2 {
+		t.Fatalf("expected 1 turn with 2 tool calls, got %+v", turns)
+	}
+	if got := turns[0].ToolCalls[0].EndTime.Sub(turns[0].ToolCalls[0].StartTime); got != 25*time.Millisecond {
+		t.Fatalf("expected call-read-1 duration 25ms from log, got %v", got)
+	}
+	if got := turns[0].ToolCalls[1].EndTime.Sub(turns[0].ToolCalls[1].StartTime); got != 10*time.Millisecond {
+		t.Fatalf("expected call-read-2 duration 10ms from log (not 0ns), got %v", got)
+	}
+}
