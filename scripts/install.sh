@@ -2,9 +2,9 @@
 # TraceSlice Agent Tracing installer for macOS and Linux.
 #
 # Usage:
-#   curl -fsSL https://traceslice.com/install.sh | sh
-#   curl -fsSL https://traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
-#   curl -fsSL https://traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+#   curl -fsSL https://www.traceslice.com/install.sh | sh
+#   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+#   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
 #
 # Wrapped in main() so a partial download over curl | sh never runs incomplete logic.
 

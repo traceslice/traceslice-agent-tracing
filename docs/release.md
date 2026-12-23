@@ -15,7 +15,7 @@ flowchart LR
     GR --> Assets["5 平台压缩包 + checksums.txt"]
     Assets --> GHRel["GitHub Releases"]
 
-    User["终端用户"] --> Site["traceslice.com/install.sh 或 install.ps1"]
+    User["终端用户"] --> Site["www.traceslice.com/install.sh 或 install.ps1"]
     Site -- "HTTP 302" --> Raw["GitHub Raw (main/scripts/)"]
     Raw --> Script["本地执行安装脚本"]
     Script -- "HTTPS 下载 + SHA256 校验" --> GHRel
@@ -122,8 +122,8 @@ git push origin v0.1.0
 
 | 官网入口 URL | 重定向目标（GitHub Raw） |
 | --- | --- |
-| `https://traceslice.com/install.sh` | `https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.sh` |
-| `https://traceslice.com/install.ps1` | `https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.ps1` |
+| `https://www.traceslice.com/install.sh` | `https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.sh` |
+| `https://www.traceslice.com/install.ps1` | `https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.ps1` |
 
 ### Nginx 配置示例
 
@@ -170,7 +170,7 @@ irm https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/s
 ```sh
 # 默认安装最新版本到临时目录（不污染本机环境）
 TMP_BIN="$(mktemp -d)"
-curl -fsSL https://traceslice.com/install.sh | TRACESLICE_INSTALL_DIR="$TMP_BIN" sh
+curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR="$TMP_BIN" sh
 "$TMP_BIN/traceslice-agent-tracing" --version
 rm -rf "$TMP_BIN"
 ```
@@ -179,7 +179,7 @@ rm -rf "$TMP_BIN"
 
 ```powershell
 $env:TRACESLICE_INSTALL_DIR = Join-Path $env:TEMP "traceslice-verify"
-irm https://traceslice.com/install.ps1 | iex
+irm https://www.traceslice.com/install.ps1 | iex
 & "$env:TRACESLICE_INSTALL_DIR\traceslice-agent-tracing.exe" --version
 Remove-Item $env:TRACESLICE_INSTALL_DIR -Recurse -Force
 ```
@@ -195,14 +195,14 @@ Remove-Item $env:TRACESLICE_INSTALL_DIR -Recurse -Force
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
 $env:TRACESLICE_VERSION = "v0.1.0"
-irm https://traceslice.com/install.ps1 | iex
+irm https://www.traceslice.com/install.ps1 | iex
 ```
 
 维护者也可以在 GitHub Releases 页面将有问题的版本标记为 Pre-release 或删除，使 `releases/latest` 重新指向之前的稳定版本。
@@ -215,4 +215,4 @@ irm https://traceslice.com/install.ps1 | iex
 - [ ] 确认仓库 **Settings → Actions → General** 允许 `GITHUB_TOKEN` 写入 Release。
 - [ ] 推送 `v0.1.0` Tag，确认 Release workflow 成功产出 6 个文件。
 - [ ] 在 macOS / Linux / Windows 上通过 GitHub Raw 实测安装脚本并验证 `traceslice-agent-tracing --version` 与 `doctor`。
-- [ ] 官网上线 `https://traceslice.com/install.sh` 与 `https://traceslice.com/install.ps1` 的 HTTP 302 重定向规则，再次验证一键安装命令。
+- [ ] 官网上线 `https://www.traceslice.com/install.sh` 与 `https://www.traceslice.com/install.ps1` 的 HTTP 302 重定向规则，再次验证一键安装命令。

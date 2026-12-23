@@ -36,13 +36,13 @@
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://traceslice.com/install.sh | sh
+curl -fsSL https://www.traceslice.com/install.sh | sh
 ```
 
 **Windows（PowerShell 5.1 / 7+）：**
 
 ```powershell
-irm https://traceslice.com/install.ps1 | iex
+irm https://www.traceslice.com/install.ps1 | iex
 ```
 
 安装完成后验证版本：
@@ -56,14 +56,14 @@ traceslice-agent-tracing --version
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
 $env:TRACESLICE_VERSION = "v0.1.0"
-irm https://traceslice.com/install.ps1 | iex
+irm https://www.traceslice.com/install.ps1 | iex
 ```
 
 ### 自定义安装目录
@@ -73,14 +73,14 @@ irm https://traceslice.com/install.ps1 | iex
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
 $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice\bin"
-irm https://traceslice.com/install.ps1 | iex
+irm https://www.traceslice.com/install.ps1 | iex
 ```
 
 ### 从 GitHub Releases 手动下载安装

@@ -10,13 +10,13 @@
     current user's PATH without requiring Administrator privileges.
 
 .EXAMPLE
-    irm https://traceslice.com/install.ps1 | iex
+    irm https://www.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_VERSION = "v0.1.0"; irm https://traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_VERSION = "v0.1.0"; irm https://www.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice"; irm https://traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice"; irm https://www.traceslice.com/install.ps1 | iex
 #>
 
 Set-StrictMode -Version Latest
