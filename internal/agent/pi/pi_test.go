@@ -139,4 +139,41 @@ func TestParseTreeSessionWithFork(t *testing.T) {
 	if resB.Turns[0].TurnID != "m1:m5" || resB.Turns[0].FinalOutput != "Branch B forked answer" {
 		t.Fatalf("unexpected branch B turn: id=%q out=%q", resB.Turns[0].TurnID, resB.Turns[0].FinalOutput)
 	}
+
+	// Also verify fallback LLM timing from session.jsonl when no runtime meta is present:
+	// Pi sets message.timestamp at LLM request start and entry.timestamp when persisted at LLM completion.
+	t.Run("assistant_msg_start_vs_entry_end_timing", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "timing.jsonl")
+		jsonl := strings.Join([]string{
+			`{"type":"session","id":"sess-timing","timestamp":"2025-12-23T01:00:00Z","cwd":"/repo/app"}`,
+			`{"type":"message","id":"u1","parentId":"","timestamp":"2025-12-23T01:00:01.000Z","message":{"role":"user","content":"hi","timestamp":1766451601000}}`,
+			`{"type":"message","id":"a1","parentId":"u1","timestamp":"2025-12-23T01:00:02.600Z","message":{"role":"assistant","provider":"deepseek","model":"deepseek-chat","stopReason":"toolUse","timestamp":1766451601004,"content":[{"type":"toolCall","id":"tc_bash","name":"bash","arguments":{"command":"ls"}}]}}`,
+			`{"type":"message","id":"r1","parentId":"a1","timestamp":"2025-12-23T01:00:02.640Z","message":{"role":"toolResult","toolCallId":"tc_bash","toolName":"bash","isError":false,"timestamp":1766451602640,"content":[{"type":"text","text":"ok"}]}}`,
+			`{"type":"message","id":"a2","parentId":"r1","timestamp":"2025-12-23T01:00:04.140Z","message":{"role":"assistant","provider":"deepseek","model":"deepseek-chat","stopReason":"stop","timestamp":1766451602642,"content":[{"type":"text","text":"done"}]}}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(p, []byte(jsonl), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		noMetaAd := &Adapter{RuntimeDir: t.TempDir()}
+		res, err := noMetaAd.ParseTranscriptWithOptions(p, agent.ParseOptions{IncludeUnfinalized: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Turns) != 1 {
+			t.Fatalf("expected 1 turn, got %d", len(res.Turns))
+		}
+		turn := res.Turns[0]
+		llm0Dur := turn.LLMCalls[0].EndTime.Sub(turn.LLMCalls[0].StartTime).Milliseconds()
+		tool0Dur := turn.ToolCalls[0].EndTime.Sub(turn.ToolCalls[0].StartTime).Milliseconds()
+		llm1Dur := turn.LLMCalls[1].EndTime.Sub(turn.LLMCalls[1].StartTime).Milliseconds()
+		if llm0Dur != 1596 {
+			t.Fatalf("expected LLM[0] duration 1596ms, got %dms", llm0Dur)
+		}
+		if tool0Dur != 40 {
+			t.Fatalf("expected Tool[0] duration 40ms (not inflated by LLM), got %dms", tool0Dur)
+		}
+		if llm1Dur != 1498 {
+			t.Fatalf("expected LLM[1] duration 1498ms, got %dms", llm1Dur)
+		}
+	})
 }

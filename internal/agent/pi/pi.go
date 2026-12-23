@@ -113,7 +113,9 @@ function collectTools(pi: any) {
 
 export default function tracesliceTracingExtension(pi: any) {
   let systemPrompt = "";
+  let currentTurnStart = 0;
   const toolTimings: Record<string, ToolTiming> = {};
+  const llmTimings: Record<string, ToolTiming> = {};
 
   pi.on("before_agent_start", (event: any, ctx: any) => {
     try {
@@ -121,6 +123,24 @@ export default function tracesliceTracingExtension(pi: any) {
       if (typeof sp === "string" && sp.length > 0) {
         systemPrompt = sp;
       }
+    } catch {
+      // Fail-open
+    }
+  });
+
+  pi.on("turn_start", () => {
+    currentTurnStart = Date.now();
+  });
+
+  pi.on("turn_end", (event: any) => {
+    try {
+      const now = Date.now();
+      const entryId = event?.messageEntryId ?? event?.message_entry_id ?? "";
+      if (typeof entryId === "string" && entryId.length > 0) {
+        const start = currentTurnStart > 0 ? currentTurnStart : now;
+        llmTimings[entryId] = { start, end: now };
+      }
+      currentTurnStart = 0;
     } catch {
       // Fail-open
     }
@@ -157,6 +177,10 @@ export default function tracesliceTracingExtension(pi: any) {
       for (const k of Object.keys(toolTimings)) {
         delete toolTimings[k];
       }
+      const llmTimingsSnapshot = { ...llmTimings };
+      for (const k of Object.keys(llmTimings)) {
+        delete llmTimings[k];
+      }
       const payload = JSON.stringify({
         session_id: ctx?.sessionManager?.getSessionId?.() ?? "",
         transcript_path: ctx?.sessionManager?.getSessionFile?.() ?? "",
@@ -166,6 +190,7 @@ export default function tracesliceTracingExtension(pi: any) {
         system_prompt: typeof sp === "string" ? sp : "",
         tools: collectTools(pi),
         tool_timings: timingsSnapshot,
+        llm_timings: llmTimingsSnapshot,
       });
       const child = spawn(TRACESLICE_BIN, ["hook", "pi"], {
         stdio: ["pipe", "ignore", "ignore"],
@@ -234,10 +259,11 @@ type runtimeMeta struct {
 	SystemPrompt string                `json:"system_prompt,omitempty"`
 	Tools        []ir.ToolDefinition   `json:"tools,omitempty"`
 	ToolTimings  map[string]toolTiming `json:"tool_timings,omitempty"`
+	LLMTimings   map[string]toolTiming `json:"llm_timings,omitempty"`
 }
 
 // ParseHookStdin decodes the JSON payload sent by our Pi extension on agent_end
-// and persists runtime metadata (system prompt, active tools, exact tool timings) for transcript enrichment.
+// and persists runtime metadata (system prompt, active tools, exact tool & LLM timings) for transcript enrichment.
 func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return agent.HookEvent{}, nil
@@ -253,6 +279,7 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 		SystemPrompt   string                `json:"system_prompt"`
 		Tools          []ir.ToolDefinition   `json:"tools"`
 		ToolTimings    map[string]toolTiming `json:"tool_timings"`
+		LLMTimings     map[string]toolTiming `json:"llm_timings"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return agent.HookEvent{}, fmt.Errorf("parse pi hook stdin: %w", err)
@@ -266,7 +293,7 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 		turnID = raw.TurnID
 	}
 
-	if raw.SystemPrompt != "" || len(raw.Tools) > 0 || len(raw.ToolTimings) > 0 {
+	if raw.SystemPrompt != "" || len(raw.Tools) > 0 || len(raw.ToolTimings) > 0 || len(raw.LLMTimings) > 0 {
 		sid := raw.SessionID
 		if sid == "" && tp != "" {
 			sid = strings.TrimSuffix(filepath.Base(tp), filepath.Ext(tp))
@@ -276,6 +303,7 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 				SystemPrompt: raw.SystemPrompt,
 				Tools:        raw.Tools,
 				ToolTimings:  raw.ToolTimings,
+				LLMTimings:   raw.LLMTimings,
 			})
 		}
 	}
@@ -341,6 +369,21 @@ func (a *Adapter) mergeRuntimeMeta(sessionID string, incoming runtimeMeta) error
 				existing.End = v.End
 			}
 			cur.ToolTimings[k] = existing
+		}
+	}
+	if len(incoming.LLMTimings) > 0 {
+		if cur.LLMTimings == nil {
+			cur.LLMTimings = make(map[string]toolTiming, len(incoming.LLMTimings))
+		}
+		for k, v := range incoming.LLMTimings {
+			existing := cur.LLMTimings[k]
+			if v.Start > 0 {
+				existing.Start = v.Start
+			}
+			if v.End > 0 {
+				existing.End = v.End
+			}
+			cur.LLMTimings[k] = existing
 		}
 	}
 	encoded, err := json.Marshal(cur)
@@ -603,12 +646,36 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				}
 
 				text, thinking, toolCalls := extractPiAssistantContent(msg.Content)
-				startTime := cur.lastMessageTime
-				if startTime.IsZero() || (!ts.IsZero() && startTime.After(ts)) {
-					startTime = ts
+				// In Pi's session.jsonl, msg.Timestamp is set when the assistant message is initialized
+				// (before LLM streaming begins), while the outer entry e.Timestamp is written when the
+				// completed assistant message is persisted to disk.
+				msgTS := parseTimestamp(msg.Timestamp)
+				entryTS := parseTimestamp(e.Timestamp)
+				exactLLMStart, exactLLMEnd := lookupTimingMap(rtMeta.LLMTimings, e.ID)
+
+				startTime := exactLLMStart
+				timingEstimated := false
+				if startTime.IsZero() {
+					timingEstimated = true
+					startTime = msgTS
+					if startTime.IsZero() {
+						startTime = cur.lastMessageTime
+					}
+					if startTime.IsZero() {
+						startTime = entryTS
+					}
 				}
-				endTime := ts
+				endTime := exactLLMEnd
 				if endTime.IsZero() {
+					if !entryTS.IsZero() && !entryTS.Before(startTime) {
+						endTime = entryTS
+					} else if !msgTS.IsZero() && !msgTS.Before(startTime) {
+						endTime = msgTS
+					} else {
+						endTime = startTime
+					}
+				}
+				if endTime.Before(startTime) {
 					endTime = startTime
 				}
 				outMsg := ir.Message{
@@ -623,7 +690,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					Model:           model,
 					StartTime:       startTime,
 					EndTime:         endTime,
-					TimingEstimated: !startTime.Equal(endTime),
+					TimingEstimated: timingEstimated,
 					Input:           append([]ir.Message(nil), history...),
 					Output:          []ir.Message{outMsg},
 					Usage:           normalizePiUsage(msg.Usage),
@@ -958,10 +1025,14 @@ func condStr(cond bool, s string) string {
 }
 
 func lookupToolTiming(meta runtimeMeta, callID string) (start, end time.Time) {
-	if callID == "" || len(meta.ToolTimings) == 0 {
+	return lookupTimingMap(meta.ToolTimings, callID)
+}
+
+func lookupTimingMap(m map[string]toolTiming, key string) (start, end time.Time) {
+	if key == "" || len(m) == 0 {
 		return time.Time{}, time.Time{}
 	}
-	t, ok := meta.ToolTimings[callID]
+	t, ok := m[key]
 	if !ok {
 		return time.Time{}, time.Time{}
 	}
