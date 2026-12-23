@@ -552,33 +552,41 @@ func TestPluginRuntimeV2PaginationContextAndProjectFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create a tiny mock binary that records each stdin JSON payload to a file in outDir.
-	var mockBin string
+	// Build a tiny real executable as mock TRACESLICE_BIN so Node's spawn() works
+	// identically on macOS, Linux, and Windows (Node 22+ rejects spawning .cmd without shell).
+	mockBin := filepath.Join(tmp, "mock-traceslice")
 	if runtime.GOOS == "windows" {
-		mockBin = filepath.Join(tmp, "mock-traceslice.cmd")
-		script := "@echo off\r\n\"" + nodeBin + "\" \"" + filepath.Join(tmp, "capture.mjs") + "\"\r\n"
-		if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		mockBin = filepath.Join(tmp, "mock-traceslice.sh")
-		script := "#!/bin/sh\nexec \"" + nodeBin + "\" \"" + filepath.Join(tmp, "capture.mjs") + "\"\n"
-		if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mockBin += ".exe"
 	}
-	captureScript := `
-import fs from "node:fs";
-import path from "node:path";
-const chunks = [];
-for await (const c of process.stdin) chunks.push(c);
-const body = Buffer.concat(chunks).toString("utf8");
-const outDir = process.env.CAPTURE_DIR;
-const file = path.join(outDir, Date.now() + "-" + process.pid + "-" + Math.random().toString(36).slice(2) + ".json");
-fs.writeFileSync(file, body, "utf8");
+	mockSrc := filepath.Join(tmp, "mock_capture.go")
+	mockCode := `package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+func main() {
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		os.Exit(1)
+	}
+	dir := os.Getenv("CAPTURE_DIR")
+	name := fmt.Sprintf("%d-%d.json", time.Now().UnixNano(), os.Getpid())
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+		os.Exit(1)
+	}
+}
 `
-	if err := os.WriteFile(filepath.Join(tmp, "capture.mjs"), []byte(captureScript), 0o644); err != nil {
+	if err := os.WriteFile(mockSrc, []byte(mockCode), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", mockBin, mockSrc)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build mock binary: %v\n%s", err, string(out))
 	}
 
 	ad := &Adapter{HomeDir: tmp}
