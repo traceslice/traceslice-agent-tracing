@@ -78,6 +78,12 @@ type HookResponder interface {
 	HookStdout() string
 }
 
+// ProcessLockProvider is an optional interface for adapters that require a
+// cross-process lock file around hook and sync execution (e.g. OpenCode).
+type ProcessLockProvider interface {
+	ProcessLockName() string
+}
+
 // Adapter is the common interface implemented by every supported agent.
 type Adapter interface {
 	Name() string

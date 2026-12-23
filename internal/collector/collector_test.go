@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/state"
 )
@@ -274,4 +276,135 @@ func TestRunHookSyncWithRetryWaitsForClaudeTranscriptFlush(t *testing.T) {
 	if spanCount != 2 {
 		t.Fatalf("expected 2 spans (root AGENT + child LLM), got %d", spanCount)
 	}
+}
+
+func TestHelperOpenCodeHookProcess(t *testing.T) {
+	if os.Getenv("TRACESLICE_TEST_OPENCODE_HELPER") != "1" {
+		return
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if _, err := RunHook(context.Background(), opencode.New(), os.Stdin, logger); err != nil {
+		t.Fatalf("RunHook helper failed: %v", err)
+	}
+}
+
+func TestOpenCodeThreeConcurrentProcessesDedup(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Slow down export slightly so all 3 independent processes overlap in flight.
+		time.Sleep(150 * time.Millisecond)
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	nowMs := time.Now().UTC().Add(-5 * time.Second).UnixMilli()
+	payload := `{"session_id":"ses_concurrent_3","cwd":"/repo/demo","hook_event_name":"session.execution.succeeded","messages":[` +
+		`{"id":"u1","sessionID":"ses_concurrent_3","role":"user","time":{"created":` + formatInt64(nowMs) + `},"content":"hello"},` +
+		`{"id":"a1","sessionID":"ses_concurrent_3","role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","finish":"stop","time":{"created":` + formatInt64(nowMs+100) + `,"completed":` + formatInt64(nowMs+500) + `},"content":"world"}` +
+		`]}`
+
+	const numProcs = 3
+	cmds := make([]*exec.Cmd, numProcs)
+	outputs := make([][]byte, numProcs)
+	errs := make([]error, numProcs)
+
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for i := 0; i < numProcs; i++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperOpenCodeHookProcess$")
+		cmd.Env = append(os.Environ(),
+			"TRACESLICE_TEST_OPENCODE_HELPER=1",
+			config.EnvConfigDir+"="+cfgDir,
+			config.EnvEndpoint+"="+srv.URL,
+			config.EnvAPIKey+"=ts_write_test",
+		)
+		cmd.Stdin = strings.NewReader(payload)
+		cmds[i] = cmd
+
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			outputs[idx], errs[idx] = cmds[idx].CombinedOutput()
+		}(i)
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	for i := 0; i < numProcs; i++ {
+		if errs[i] != nil {
+			t.Fatalf("process %d failed: %v\noutput:\n%s", i, errs[i], string(outputs[i]))
+		}
+	}
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 OTLP export across %d concurrent processes, got %d", numProcs, got)
+	}
+
+	lockPath := filepath.Join(cfgDir, "state", "opencode.lock")
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected opencode.lock at %s: %v", lockPath, err)
+	}
+}
+
+func TestOpenCodeRunHookAndSyncFileShareLock(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv(config.EnvConfigDir, cfgDir)
+
+	lockPath := filepath.Join(cfgDir, "state", "opencode.lock")
+	unlock, err := state.LockFile(context.Background(), lockPath)
+	if err != nil {
+		t.Fatalf("LockFile: %v", err)
+	}
+	defer unlock()
+
+	cfg := config.Default()
+	cfg.Endpoint = "http://127.0.0.1:4318"
+	cfg.APIKey = "ts_write_test"
+
+	snapPath := filepath.Join(cfgDir, "snap.json")
+	if err := os.WriteFile(snapPath, []byte(`{"session_id":"ses_lock","messages":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if _, err := SyncFile(ctx, opencode.New(), cfg, snapPath, false, nil); err == nil {
+		t.Fatalf("expected SyncFile to block on shared opencode.lock while held")
+	}
+
+	unlock()
+
+	summary, err := SyncFile(context.Background(), opencode.New(), cfg, snapPath, false, nil)
+	if err != nil {
+		t.Fatalf("expected SyncFile to succeed after opencode.lock released: %v", err)
+	}
+	if summary.TotalTurns != 0 {
+		t.Fatalf("expected 0 turns, got %+v", summary)
+	}
+}
+
+func formatInt64(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [24]byte
+	i := len(buf)
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }

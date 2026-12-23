@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
@@ -42,10 +43,16 @@ func RunHook(ctx context.Context, ad agent.TranscriptAdapter, stdin io.Reader, l
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	data, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(stdin, 16<<20))
 	if err != nil {
 		return SyncSummary{}, fmt.Errorf("read hook stdin: %w", err)
 	}
+	unlock, err := acquireAdapterLock(ctx, ad, logger)
+	if err != nil {
+		return SyncSummary{}, err
+	}
+	defer unlock()
+
 	ev, err := ad.ParseHookStdin(data)
 	if err != nil {
 		return SyncSummary{}, err
@@ -122,6 +129,12 @@ func SyncFile(
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	unlock, err := acquireAdapterLock(ctx, ad, logger)
+	if err != nil {
+		return SyncSummary{TranscriptPath: transcriptPath}, err
+	}
+	defer unlock()
+
 	store, err := state.Open()
 	if err != nil {
 		return SyncSummary{TranscriptPath: transcriptPath}, err
@@ -250,6 +263,28 @@ func syncFileWithStore(
 		"parse_warnings", summary.ParseWarnings,
 	)
 	return summary, nil
+}
+
+func acquireAdapterLock(ctx context.Context, ad agent.Adapter, logger *slog.Logger) (func(), error) {
+	lp, ok := ad.(agent.ProcessLockProvider)
+	if !ok {
+		return func() {}, nil
+	}
+	lockName := strings.TrimSpace(lp.ProcessLockName())
+	if lockName == "" {
+		return func() {}, nil
+	}
+	stateDir, err := config.StateDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve process lock dir: %w", err)
+	}
+	lockPath := filepath.Join(stateDir, lockName)
+	unlock, err := state.LockFile(ctx, lockPath)
+	if err != nil {
+		logger.Warn("failed to acquire process lock", "agent", ad.Name(), "lock", lockPath, "err", err)
+		return nil, err
+	}
+	return unlock, nil
 }
 
 // OpenFileLogger opens ~/.traceslice/logs/collector.log for append-only diagnostic logging.

@@ -1,12 +1,21 @@
 package opencode
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
+	"github.com/traceslice/traceslice-agent-tracing/internal/config"
+	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
+	"github.com/traceslice/traceslice-agent-tracing/internal/otlp"
 )
 
 func TestInstallCheckUninstall(t *testing.T) {
@@ -34,11 +43,21 @@ func TestInstallCheckUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := string(data)
-	if !strings.Contains(content, `"/usr/local/bin/traceslice-agent-tracing"`) {
-		t.Fatalf("plugin missing binary path:\n%s", content)
-	}
-	if !strings.Contains(content, `id: "traceslice-tracing"`) || !strings.Contains(content, `async setup(ctx: any)`) {
-		t.Fatalf("plugin missing OpenCode v2 default definition (id + setup):\n%s", content)
+	for _, needle := range []string{
+		`"/usr/local/bin/traceslice-agent-tracing"`,
+		`id: "traceslice-tracing"`,
+		`async setup(ctx: any)`,
+		`event?.data?.sessionID`,
+		`api?.session?.message?.list`,
+		`order: "asc"`,
+		`api?.experimental?.session?.contextUsage`,
+		`includeText: true`,
+		`CONTEXT_USAGE_TIMEOUT_MS = 2500`,
+		`matchesPluginDirectory`,
+	} {
+		if !strings.Contains(content, needle) {
+			t.Fatalf("plugin missing expected snippet %q", needle)
+		}
 	}
 
 	if err := ad.Uninstall(opts); err != nil {
@@ -161,5 +180,584 @@ func TestParseHookStdinAndSnapshotParse(t *testing.T) {
 	}
 	if turn.ToolCalls[0].CallID != "call_bash_1" || turn.ToolCalls[0].Name != "bash" || turn.ToolCalls[0].Result != "PASS" || turn.ToolCalls[0].IsError {
 		t.Fatalf("unexpected ToolCall[0]: %+v", turn.ToolCalls[0])
+	}
+}
+
+func TestParseV2MessagesAndToolTiming(t *testing.T) {
+	snapDir := t.TempDir()
+	ad := &Adapter{SnapshotDir: snapDir}
+
+	// OpenCode v2 flat message list shape: top-level id/role/model/time/tokens/content
+	// with both inline tool part (durationMs) and split tool-call + role="tool" result.
+	payload := `{
+		"session_id": "ses_v2_001",
+		"cwd": "/workspace/app",
+		"hook_event_name": "session.execution.succeeded",
+		"messages": [
+			{
+				"id": "msg_u1",
+				"sessionID": "ses_v2_001",
+				"role": "user",
+				"time": {"created": 1766452000000},
+				"content": "Inspect go.mod and run build"
+			},
+			{
+				"id": "msg_a1",
+				"sessionID": "ses_v2_001",
+				"role": "assistant",
+				"model": "anthropic/claude-sonnet-4-5",
+				"finishReason": "tool_calls",
+				"time": {"created": 1766452001000, "completed": 1766452003500},
+				"tokens": {"input": 300, "output": 80, "reasoning": 40, "cache": {"read": 1000, "write": 50}},
+				"content": [
+					{"type": "reasoning", "text": "Need to read go.mod and run go build."},
+					{
+						"type": "tool",
+						"name": "read",
+						"callID": "call_read_1",
+						"status": "completed",
+						"input": {"path": "go.mod"},
+						"output": "module example.com/app",
+						"time": {"start": 1766452001200},
+						"durationMs": 350
+					},
+					{
+						"type": "tool-call",
+						"toolName": "bash",
+						"toolCallId": "call_bash_2",
+						"args": {"command": "go build ./..."},
+						"time": {"start": 1766452002000}
+					}
+				]
+			},
+			{
+				"id": "msg_t1",
+				"sessionID": "ses_v2_001",
+				"role": "tool",
+				"time": {"created": 1766452003200},
+				"content": [
+					{
+						"type": "tool-result",
+						"toolCallId": "call_bash_2",
+						"result": "build failed: missing dep",
+						"isError": true,
+						"time": {"end": 1766452003200}
+					}
+				]
+			},
+			{
+				"id": "msg_a2",
+				"sessionID": "ses_v2_001",
+				"role": "assistant",
+				"model": {"providerID": "anthropic", "id": "claude-sonnet-4-5"},
+				"finish_reason": "stop",
+				"time": {"created": 1766452004000, "completed": 1766452005000},
+				"tokens": {"inputTokens": 400, "outputTokens": 25, "cacheRead": 1200},
+				"content": [
+					{"type": "output_text", "text": "Build failed due to a missing dependency."}
+				]
+			}
+		]
+	}`
+
+	ev, err := ad.ParseHookStdin([]byte(payload))
+	if err != nil {
+		t.Fatalf("ParseHookStdin failed: %v", err)
+	}
+	res, err := ad.ParseTranscriptWithOptions(ev.TranscriptPath, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions failed: %v", err)
+	}
+	if len(res.Turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(res.Turns))
+	}
+
+	turn := res.Turns[0]
+	if turn.UserInput != "Inspect go.mod and run build" {
+		t.Fatalf("unexpected UserInput: %q", turn.UserInput)
+	}
+	if turn.FinalOutput != "Build failed due to a missing dependency." {
+		t.Fatalf("unexpected FinalOutput: %q", turn.FinalOutput)
+	}
+	if len(turn.LLMCalls) != 2 {
+		t.Fatalf("expected 2 LLMCalls, got %d", len(turn.LLMCalls))
+	}
+	llm0 := turn.LLMCalls[0]
+	if llm0.Provider != "anthropic" || llm0.Model != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected provider/model: %s / %s", llm0.Provider, llm0.Model)
+	}
+	if llm0.Reasoning != "Need to read go.mod and run go build." {
+		t.Fatalf("unexpected reasoning: %q", llm0.Reasoning)
+	}
+	if llm0.Usage.Input != 1350 || llm0.Usage.Output != 120 || llm0.Usage.Reasoning != 40 || llm0.Usage.CacheRead != 1000 || llm0.Usage.CacheWrite != 50 {
+		t.Fatalf("unexpected llm0 usage: %+v", llm0.Usage)
+	}
+	llm1 := turn.LLMCalls[1]
+	if llm1.Provider != "anthropic" || llm1.Model != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected llm1 provider/model: %s / %s", llm1.Provider, llm1.Model)
+	}
+	if llm1.Usage.Input != 1600 || llm1.Usage.Output != 25 || llm1.Usage.CacheRead != 1200 {
+		t.Fatalf("unexpected llm1 usage: %+v", llm1.Usage)
+	}
+
+	if len(turn.ToolCalls) != 2 {
+		t.Fatalf("expected 2 ToolCalls, got %d", len(turn.ToolCalls))
+	}
+	tc0 := turn.ToolCalls[0]
+	if tc0.CallID != "call_read_1" || tc0.Name != "read" || tc0.Result != "module example.com/app" || tc0.IsError {
+		t.Fatalf("unexpected tc0: %+v", tc0)
+	}
+	if gotDur := tc0.EndTime.Sub(tc0.StartTime); gotDur != 350*time.Millisecond {
+		t.Fatalf("tc0 duration = %v, want 350ms", gotDur)
+	}
+	tc1 := turn.ToolCalls[1]
+	if tc1.CallID != "call_bash_2" || tc1.Name != "bash" || !tc1.IsError || tc1.Result != "build failed: missing dep" {
+		t.Fatalf("unexpected tc1: %+v", tc1)
+	}
+	if gotDur := tc1.EndTime.Sub(tc1.StartTime); gotDur != 1200*time.Millisecond {
+		t.Fatalf("tc1 duration = %v, want 1200ms", gotDur)
+	}
+}
+
+func TestContextUsageAttachedOnlyToLatestTurn(t *testing.T) {
+	snapDir := t.TempDir()
+	ad := &Adapter{SnapshotDir: snapDir}
+
+	nowMs := time.Now().UTC().Add(-10 * time.Second).UnixMilli()
+	payload := map[string]any{
+		"session_id":      "ses_ctx_1",
+		"cwd":             "/repo/demo",
+		"hook_event_name": "session.execution.succeeded",
+		"messages": []any{
+			map[string]any{
+				"id":      "u1",
+				"role":    "user",
+				"time":    map[string]any{"created": nowMs},
+				"content": "First question",
+			},
+			map[string]any{
+				"id":       "a1",
+				"role":     "assistant",
+				"provider": "openai",
+				"model":    "gpt-5",
+				"finish":   "stop",
+				"time":     map[string]any{"created": nowMs + 100, "completed": nowMs + 500},
+				"content":  []any{map[string]any{"type": "text", "text": "First answer"}},
+			},
+			map[string]any{
+				"id":      "u2",
+				"role":    "user",
+				"time":    map[string]any{"created": nowMs + 1000},
+				"content": "Second question",
+			},
+			map[string]any{
+				"id":       "a2",
+				"role":     "assistant",
+				"provider": "openai",
+				"model":    "gpt-5",
+				"finish":   "stop",
+				"time":     map[string]any{"created": nowMs + 1100, "completed": nowMs + 1500},
+				"content":  []any{map[string]any{"type": "text", "text": "Second answer"}},
+			},
+		},
+		"context_usage": map[string]any{
+			"prompt": map[string]any{
+				"system": []any{
+					map[string]any{"id": "base", "text": "You are OpenCode."},
+					map[string]any{"id": "rules", "text": "Always run tests."},
+				},
+				"tools": []any{
+					map[string]any{
+						"name":        "bash",
+						"description": "Run shell commands",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"command": map[string]any{"type": "string"}},
+						},
+					},
+					map[string]any{
+						"id":   "read",
+						"text": `{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}`,
+					},
+				},
+			},
+		},
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := ad.ParseHookStdin(raw)
+	if err != nil {
+		t.Fatalf("ParseHookStdin: %v", err)
+	}
+	res, err := ad.ParseTranscriptWithOptions(ev.TranscriptPath, agent.ParseOptions{IncludeUnfinalized: false})
+	if err != nil {
+		t.Fatalf("ParseTranscriptWithOptions: %v", err)
+	}
+	if len(res.Turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(res.Turns))
+	}
+
+	// Turn 1 must NOT have SystemPrompt or ToolDefinitions.
+	if res.Turns[0].SystemPrompt != "" || len(res.Turns[0].ToolDefinitions) != 0 {
+		t.Fatalf("turn 0 should not have context metadata, got sys=%q tools=%d", res.Turns[0].SystemPrompt, len(res.Turns[0].ToolDefinitions))
+	}
+
+	// Turn 2 (latest) MUST have SystemPrompt and both ToolDefinitions with schema.
+	latest := res.Turns[1]
+	wantSys := "You are OpenCode.\n\nAlways run tests."
+	if latest.SystemPrompt != wantSys {
+		t.Fatalf("latest SystemPrompt = %q, want %q", latest.SystemPrompt, wantSys)
+	}
+	if len(latest.ToolDefinitions) != 2 {
+		t.Fatalf("expected 2 ToolDefinitions on latest turn, got %d", len(latest.ToolDefinitions))
+	}
+	if latest.ToolDefinitions[0].Name != "bash" || latest.ToolDefinitions[0].Description != "Run shell commands" || latest.ToolDefinitions[0].Parameters == nil {
+		t.Fatalf("unexpected ToolDefinitions[0]: %+v", latest.ToolDefinitions[0])
+	}
+	if latest.ToolDefinitions[1].Name != "read" || latest.ToolDefinitions[1].Description != "Read a file" || latest.ToolDefinitions[1].Parameters == nil {
+		t.Fatalf("unexpected ToolDefinitions[1]: %+v", latest.ToolDefinitions[1])
+	}
+
+	// Verify OTLP exporter emits gen_ai.system_instructions and gen_ai.tool.definitions only for Turn 2.
+	cfg := config.Default()
+	cfg.Endpoint = "http://127.0.0.1:4318"
+	cfg.APIKey = "ts_test"
+	exp, err := otlp.NewExporter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, exported, _ := exp.BuildRequest(res.Turns)
+	if exported != 2 {
+		t.Fatalf("expected 2 exported turns, got %d", exported)
+	}
+	var sysCount, toolDefCount int
+	for _, rs := range req.ResourceSpans {
+		for _, ss := range rs.ScopeSpans {
+			for _, sp := range ss.Spans {
+				for _, kv := range sp.Attributes {
+					if kv.Key == "gen_ai.system_instructions" {
+						sysCount++
+					}
+					if kv.Key == "gen_ai.tool.definitions" {
+						toolDefCount++
+					}
+				}
+			}
+		}
+	}
+	if sysCount != 1 || toolDefCount != 1 {
+		t.Fatalf("expected gen_ai.system_instructions=1 and gen_ai.tool.definitions=1, got sys=%d tools=%d", sysCount, toolDefCount)
+	}
+}
+
+func TestContextUsageDegradation(t *testing.T) {
+	baseMsgs := []any{
+		map[string]any{"id": "u1", "role": "user", "time": map[string]any{"created": 1766452000000}, "content": "hi"},
+		map[string]any{"id": "a1", "role": "assistant", "finish": "stop", "time": map[string]any{"created": 1766452001000, "completed": 1766452002000}, "content": "hello"},
+	}
+
+	cases := []struct {
+		name    string
+		payload map[string]any
+		wantLog string
+	}{
+		{
+			name: "incompatible context_usage format",
+			payload: map[string]any{
+				"session_id":    "ses_deg_1",
+				"messages":      baseMsgs,
+				"context_usage": map[string]any{"unexpected_field": 42},
+			},
+			wantLog: "incompatible format",
+		},
+		{
+			name: "oversized system_prompt",
+			payload: map[string]any{
+				"session_id":    "ses_deg_2",
+				"messages":      baseMsgs,
+				"system_prompt": strings.Repeat("x", maxSystemPromptBytes+10),
+			},
+			wantLog: "system_prompt exceeds size limit",
+		},
+		{
+			name: "oversized tool_definitions",
+			payload: map[string]any{
+				"session_id": "ses_deg_3",
+				"messages":   baseMsgs,
+				"tool_definitions": []ir.ToolDefinition{
+					{Name: "huge", Description: strings.Repeat("y", maxToolDefsBytes+10)},
+				},
+			},
+			wantLog: "tool_definitions exceeds size limit",
+		},
+		{
+			name: "plugin timeout diagnostics",
+			payload: map[string]any{
+				"session_id": "ses_deg_4",
+				"messages":   baseMsgs,
+				"diagnostics": map[string]any{
+					"context_usage_status": "timeout",
+					"context_usage_error":  "contextUsage timed out after 2500ms",
+				},
+			},
+			wantLog: "contextUsage degraded",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ad := &Adapter{SnapshotDir: t.TempDir()}
+			raw, err := json.Marshal(tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev, err := ad.ParseHookStdin(raw)
+			if err != nil {
+				t.Fatalf("ParseHookStdin: %v", err)
+			}
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			res, err := ad.ParseTranscriptWithOptions(ev.TranscriptPath, agent.ParseOptions{
+				IncludeUnfinalized: false,
+				Logger:             logger,
+			})
+			if err != nil {
+				t.Fatalf("ParseTranscriptWithOptions failed on degraded context: %v", err)
+			}
+			if len(res.Turns) != 1 {
+				t.Fatalf("expected 1 normal turn despite context degradation, got %d", len(res.Turns))
+			}
+			if res.Turns[0].SystemPrompt != "" || len(res.Turns[0].ToolDefinitions) != 0 {
+				t.Fatalf("expected degraded context to be empty, got sys=%q tools=%d", res.Turns[0].SystemPrompt, len(res.Turns[0].ToolDefinitions))
+			}
+			if !strings.Contains(logBuf.String(), tc.wantLog) {
+				t.Fatalf("expected warning log containing %q, got %q", tc.wantLog, logBuf.String())
+			}
+		})
+	}
+}
+
+func TestPluginRuntimeV2PaginationContextAndProjectFilter(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping TypeScript plugin runtime test")
+	}
+
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "captured")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a tiny mock binary that records each stdin JSON payload to a file in outDir.
+	var mockBin string
+	if runtime.GOOS == "windows" {
+		mockBin = filepath.Join(tmp, "mock-traceslice.cmd")
+		script := "@echo off\r\n\"" + nodeBin + "\" \"" + filepath.Join(tmp, "capture.mjs") + "\"\r\n"
+		if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		mockBin = filepath.Join(tmp, "mock-traceslice.sh")
+		script := "#!/bin/sh\nexec \"" + nodeBin + "\" \"" + filepath.Join(tmp, "capture.mjs") + "\"\n"
+		if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	captureScript := `
+import fs from "node:fs";
+import path from "node:path";
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const body = Buffer.concat(chunks).toString("utf8");
+const outDir = process.env.CAPTURE_DIR;
+const file = path.join(outDir, Date.now() + "-" + process.pid + "-" + Math.random().toString(36).slice(2) + ".json");
+fs.writeFileSync(file, body, "utf8");
+`
+	if err := os.WriteFile(filepath.Join(tmp, "capture.mjs"), []byte(captureScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := &Adapter{HomeDir: tmp}
+	t.Setenv(EnvOpenCodeConfigDir, "")
+	res, err := ad.Install(agent.InstallOptions{BinaryPath: mockBin, Scope: "global"})
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	pluginURL := "file://" + filepath.ToSlash(res.ConfigPath)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(filepath.ToSlash(res.ConfigPath), "/") {
+		pluginURL = "file:///" + filepath.ToSlash(res.ConfigPath)
+	}
+
+	harness := `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import plugin from ` + agent.FormatJSStringLiteral(pluginURL) + `;
+
+const captureDir = process.env.CAPTURE_DIR;
+
+async function waitForFiles(count, timeoutMs = 6000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const files = fs.readdirSync(captureDir).filter(f => f.endsWith(".json")).sort();
+    if (files.length >= count) return files;
+    await new Promise(r => setTimeout(r, 30));
+  }
+  throw new Error("timed out waiting for " + count + " captured payloads");
+}
+
+// 1. Test cross-project filtering + 3-page asc pagination + contextUsage includeText=true
+const listCalls = [];
+const contextCalls = [];
+const events = [
+  // Event from ANOTHER project -> must be filtered out!
+  {
+    directory: "/projects/other-repo",
+    payload: { type: "session.execution.succeeded", data: { sessionID: "ses_other" } },
+  },
+  // Event from THIS project -> must paginate 3 pages and fetch contextUsage
+  {
+    directory: "/projects/my-repo",
+    payload: { type: "session.execution.succeeded", data: { sessionID: "ses_ok" } },
+  },
+  // Event where contextUsage throws -> must degrade and still export
+  {
+    directory: "/projects/my-repo",
+    payload: { type: "session.execution.succeeded", data: { sessionID: "ses_ctx_err" } },
+  },
+];
+
+const cleanup1 = await plugin.setup({
+  location: { directory: "/projects/my-repo" },
+  event: {
+    subscribe() {
+      return (async function* () {
+        for (const ev of events) yield ev;
+      })();
+    },
+  },
+  client: {
+    session: {
+      message: {
+        async list(params) {
+          listCalls.push(params);
+          if (params.sessionID === "ses_ok") {
+            if (!params.cursor) {
+              assert.equal(params.order, "asc", "page 1 must pass order=asc");
+              return { data: [{ id: "u1", role: "user", content: "hi" }], cursor: { next: "cur_2" } };
+            }
+            if (params.cursor === "cur_2") {
+              assert.equal(params.order, undefined, "cursor page must NOT pass order");
+              return { data: [{ id: "a1", role: "assistant", content: "step 1", finish: "tool_calls" }], cursor: { next: "cur_3" } };
+            }
+            if (params.cursor === "cur_3") {
+              return { data: [{ id: "a2", role: "assistant", content: "done", finish: "stop" }], cursor: { next: null } };
+            }
+          }
+          if (params.sessionID === "ses_ctx_err") {
+            return { data: [{ id: "u1", role: "user", content: "q" }, { id: "a1", role: "assistant", content: "a", finish: "stop" }], cursor: { next: null } };
+          }
+          throw new Error("unexpected sessionID: " + params.sessionID);
+        },
+      },
+    },
+    experimental: {
+      session: {
+        async contextUsage(params) {
+          contextCalls.push(params);
+          assert.equal(params.includeText, true);
+          if (params.sessionID === "ses_ctx_err") {
+            throw new Error("experimental endpoint disabled");
+          }
+          return {
+            prompt: {
+              system: [{ id: "base", text: "System prompt from v2" }],
+              tools: [{ name: "bash", description: "Run bash", inputSchema: { type: "object" } }],
+            },
+          };
+        },
+      },
+    },
+  },
+});
+
+const files = await waitForFiles(2);
+cleanup1();
+
+// Verify ses_other was NEVER queried!
+assert.equal(listCalls.some(c => c.sessionID === "ses_other"), false, "other project event must be filtered out");
+
+const payloads = files.map(f => JSON.parse(fs.readFileSync(path.join(captureDir, f), "utf8")));
+const okPayload = payloads.find(p => p.session_id === "ses_ok");
+assert.ok(okPayload, "missing ses_ok payload");
+assert.equal(okPayload.messages.length, 3, "expected 3 paginated messages");
+assert.deepEqual(okPayload.messages.map(m => m.id), ["u1", "a1", "a2"]);
+assert.equal(okPayload.system_prompt, "System prompt from v2");
+assert.equal(okPayload.tool_definitions.length, 1);
+assert.equal(okPayload.tool_definitions[0].name, "bash");
+assert.equal(okPayload.diagnostics.pages_fetched, 3);
+assert.equal(okPayload.diagnostics.context_usage_status, "ok");
+
+const errPayload = payloads.find(p => p.session_id === "ses_ctx_err");
+assert.ok(errPayload, "missing ses_ctx_err payload");
+assert.equal(errPayload.messages.length, 2);
+assert.equal(errPayload.system_prompt, undefined);
+assert.equal(errPayload.diagnostics.context_usage_status, "error");
+
+// 2. Test contextUsage 2.5s timeout degradation (must still export normal trace)
+const t0 = Date.now();
+const cleanup2 = await plugin.setup({
+  location: { directory: "/projects/my-repo" },
+  event: {
+    subscribe() {
+      return (async function* () {
+        yield { directory: "/projects/my-repo", payload: { type: "session.idle", data: { sessionID: "ses_timeout" } } };
+      })();
+    },
+  },
+  client: {
+    session: {
+      message: {
+        async list() {
+          return { data: [{ id: "u1", role: "user", content: "slow ctx" }, { id: "a1", role: "assistant", content: "ok", finish: "stop" }], cursor: { next: null } };
+        },
+      },
+    },
+    experimental: {
+      session: {
+        contextUsage() {
+          return new Promise(() => {}); // hangs forever
+        },
+      },
+    },
+  },
+});
+
+const filesAfterTimeout = await waitForFiles(3, 6000);
+cleanup2();
+const elapsed = Date.now() - t0;
+assert.ok(elapsed >= 2300 && elapsed < 5500, "timeout should trigger near 2.5s, got " + elapsed + "ms");
+const timeoutPayload = filesAfterTimeout
+  .map(f => JSON.parse(fs.readFileSync(path.join(captureDir, f), "utf8")))
+  .find(p => p.session_id === "ses_timeout");
+assert.ok(timeoutPayload, "missing ses_timeout payload");
+assert.equal(timeoutPayload.messages.length, 2);
+assert.equal(timeoutPayload.diagnostics.context_usage_status, "timeout");
+`
+	harnessPath := filepath.Join(tmp, "harness.mjs")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(nodeBin, harnessPath)
+	cmd.Env = append(os.Environ(), "CAPTURE_DIR="+outDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node plugin runtime harness failed: %v\noutput:\n%s", err, string(out))
 	}
 }
