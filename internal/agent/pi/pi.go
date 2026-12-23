@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
+	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 	"github.com/traceslice/traceslice-agent-tracing/internal/ir"
 )
 
@@ -19,6 +21,8 @@ const (
 	bridgeFilename = "traceslice-tracing.ts"
 )
 
+var unsafeFilenameRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
 // Adapter implements agent.ContextualTranscriptAdapter for the Pi coding agent (pi-coding-agent).
 // It installs a thin TypeScript extension that triggers `traceslice-agent-tracing hook pi` on `agent_end`,
 // and parses Pi's tree-structured session.jsonl files along the active branch.
@@ -27,6 +31,8 @@ type Adapter struct {
 	HomeDir string
 	// PiDir overrides $PI_CODING_AGENT_DIR directly in tests.
 	PiDir string
+	// RuntimeDir overrides ~/.traceslice/state/pi-runtime in tests.
+	RuntimeDir string
 }
 
 // New returns a Pi coding agent adapter.
@@ -66,6 +72,17 @@ func (a *Adapter) extensionPath(opts agent.InstallOptions) (string, error) {
 	return filepath.Join(dir, "extensions", bridgeFilename), nil
 }
 
+func (a *Adapter) runtimeDir() (string, error) {
+	if a.RuntimeDir != "" {
+		return a.RuntimeDir, nil
+	}
+	stateDir, err := config.StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(stateDir, "pi-runtime"), nil
+}
+
 func renderBridgeExtension(binaryPath string) string {
 	return fmt.Sprintf(`%s
 // Managed by traceslice-agent-tracing. Re-run `+"`traceslice-agent-tracing connect pi`"+` to update.
@@ -73,16 +90,82 @@ import { spawn } from "node:child_process";
 
 const TRACESLICE_BIN = %s;
 
+type ToolTiming = { start?: number; end?: number };
+
+function collectTools(pi: any) {
+  try {
+    const all = typeof pi?.getAllTools === "function" ? pi.getAllTools() : [];
+    if (!Array.isArray(all) || all.length === 0) return [];
+    const activeRaw = typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : null;
+    const activeSet =
+      Array.isArray(activeRaw) && activeRaw.length > 0 ? new Set(activeRaw) : null;
+    return all
+      .filter((t: any) => t && typeof t.name === "string" && (!activeSet || activeSet.has(t.name)))
+      .map((t: any) => ({
+        name: t.name,
+        description: typeof t.description === "string" ? t.description : "",
+        parameters: t.parameters,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 export default function tracesliceTracingExtension(pi: any) {
+  let systemPrompt = "";
+  const toolTimings: Record<string, ToolTiming> = {};
+
+  pi.on("before_agent_start", (event: any, ctx: any) => {
+    try {
+      const sp = event?.systemPrompt ?? ctx?.getSystemPrompt?.() ?? "";
+      if (typeof sp === "string" && sp.length > 0) {
+        systemPrompt = sp;
+      }
+    } catch {
+      // Fail-open
+    }
+  });
+
+  pi.on("tool_execution_start", (event: any) => {
+    try {
+      const id = event?.toolCallId ?? event?.tool_call_id ?? "";
+      if (typeof id === "string" && id.length > 0) {
+        toolTimings[id] = { ...(toolTimings[id] ?? {}), start: Date.now() };
+      }
+    } catch {
+      // Fail-open
+    }
+  });
+
+  pi.on("tool_execution_end", (event: any) => {
+    try {
+      const id = event?.toolCallId ?? event?.tool_call_id ?? "";
+      if (typeof id === "string" && id.length > 0) {
+        toolTimings[id] = { ...(toolTimings[id] ?? {}), end: Date.now() };
+      }
+    } catch {
+      // Fail-open
+    }
+  });
+
   pi.on("agent_end", (event: any, ctx: any) => {
     try {
       if (event?.willRetry) return;
+      const sp =
+        (typeof ctx?.getSystemPrompt === "function" ? ctx.getSystemPrompt() : "") || systemPrompt;
+      const timingsSnapshot = { ...toolTimings };
+      for (const k of Object.keys(toolTimings)) {
+        delete toolTimings[k];
+      }
       const payload = JSON.stringify({
         session_id: ctx?.sessionManager?.getSessionId?.() ?? "",
         transcript_path: ctx?.sessionManager?.getSessionFile?.() ?? "",
         leaf_id: ctx?.sessionManager?.getLeafId?.() ?? "",
         cwd: ctx?.cwd ?? process.cwd(),
         hook_event_name: "agent_end",
+        system_prompt: typeof sp === "string" ? sp : "",
+        tools: collectTools(pi),
+        tool_timings: timingsSnapshot,
       });
       const child = spawn(TRACESLICE_BIN, ["hook", "pi"], {
         stdio: ["pipe", "ignore", "ignore"],
@@ -142,19 +225,34 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	}
 }
 
-// ParseHookStdin decodes the JSON payload sent by our Pi extension on agent_end.
+type toolTiming struct {
+	Start float64 `json:"start,omitempty"`
+	End   float64 `json:"end,omitempty"`
+}
+
+type runtimeMeta struct {
+	SystemPrompt string                `json:"system_prompt,omitempty"`
+	Tools        []ir.ToolDefinition   `json:"tools,omitempty"`
+	ToolTimings  map[string]toolTiming `json:"tool_timings,omitempty"`
+}
+
+// ParseHookStdin decodes the JSON payload sent by our Pi extension on agent_end
+// and persists runtime metadata (system prompt, active tools, exact tool timings) for transcript enrichment.
 func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return agent.HookEvent{}, nil
 	}
 	var raw struct {
-		SessionID      string `json:"session_id"`
-		TurnID         string `json:"turn_id"`
-		LeafID         string `json:"leaf_id"`
-		TranscriptPath string `json:"transcript_path"`
-		SessionFile    string `json:"session_file"`
-		CWD            string `json:"cwd"`
-		HookEventName  string `json:"hook_event_name"`
+		SessionID      string                `json:"session_id"`
+		TurnID         string                `json:"turn_id"`
+		LeafID         string                `json:"leaf_id"`
+		TranscriptPath string                `json:"transcript_path"`
+		SessionFile    string                `json:"session_file"`
+		CWD            string                `json:"cwd"`
+		HookEventName  string                `json:"hook_event_name"`
+		SystemPrompt   string                `json:"system_prompt"`
+		Tools          []ir.ToolDefinition   `json:"tools"`
+		ToolTimings    map[string]toolTiming `json:"tool_timings"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return agent.HookEvent{}, fmt.Errorf("parse pi hook stdin: %w", err)
@@ -167,6 +265,21 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 	if turnID == "" {
 		turnID = raw.TurnID
 	}
+
+	if raw.SystemPrompt != "" || len(raw.Tools) > 0 || len(raw.ToolTimings) > 0 {
+		sid := raw.SessionID
+		if sid == "" && tp != "" {
+			sid = strings.TrimSuffix(filepath.Base(tp), filepath.Ext(tp))
+		}
+		if sid != "" {
+			_ = a.mergeRuntimeMeta(sid, runtimeMeta{
+				SystemPrompt: raw.SystemPrompt,
+				Tools:        raw.Tools,
+				ToolTimings:  raw.ToolTimings,
+			})
+		}
+	}
+
 	return agent.HookEvent{
 		SessionID:      raw.SessionID,
 		TurnID:         turnID,
@@ -174,6 +287,80 @@ func (a *Adapter) ParseHookStdin(data []byte) (agent.HookEvent, error) {
 		CWD:            raw.CWD,
 		EventName:      raw.HookEventName,
 	}, nil
+}
+
+func (a *Adapter) runtimeMetaPath(sessionID string) (string, error) {
+	dir, err := a.runtimeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, sanitizeSessionID(sessionID)+".json"), nil
+}
+
+func (a *Adapter) loadRuntimeMeta(sessionID string) runtimeMeta {
+	if sessionID == "" {
+		return runtimeMeta{}
+	}
+	p, err := a.runtimeMetaPath(sessionID)
+	if err != nil {
+		return runtimeMeta{}
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return runtimeMeta{}
+	}
+	var m runtimeMeta
+	if json.Unmarshal(data, &m) != nil {
+		return runtimeMeta{}
+	}
+	return m
+}
+
+func (a *Adapter) mergeRuntimeMeta(sessionID string, incoming runtimeMeta) error {
+	p, err := a.runtimeMetaPath(sessionID)
+	if err != nil {
+		return err
+	}
+	cur := a.loadRuntimeMeta(sessionID)
+	if incoming.SystemPrompt != "" {
+		cur.SystemPrompt = incoming.SystemPrompt
+	}
+	if len(incoming.Tools) > 0 {
+		cur.Tools = incoming.Tools
+	}
+	if len(incoming.ToolTimings) > 0 {
+		if cur.ToolTimings == nil {
+			cur.ToolTimings = make(map[string]toolTiming, len(incoming.ToolTimings))
+		}
+		for k, v := range incoming.ToolTimings {
+			existing := cur.ToolTimings[k]
+			if v.Start > 0 {
+				existing.Start = v.Start
+			}
+			if v.End > 0 {
+				existing.End = v.End
+			}
+			cur.ToolTimings[k] = existing
+		}
+	}
+	encoded, err := json.Marshal(cur)
+	if err != nil {
+		return err
+	}
+	return agent.WriteManagedBridgeFile(p, string(encoded))
+}
+
+func sanitizeSessionID(sid string) string {
+	s := strings.TrimSpace(sid)
+	if s == "" {
+		return "unknown-session"
+	}
+	s = unsafeFilenameRe.ReplaceAllString(s, "_")
+	s = strings.Trim(s, "._-")
+	if s == "" {
+		return "unknown-session"
+	}
+	return s
 }
 
 // ResolveTranscript locates the Pi session JSONL file from the hook event or ~/.pi/agent/sessions.
@@ -312,6 +499,14 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		sessionID = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	}
 
+	rtMeta := a.loadRuntimeMeta(sessionID)
+	if rtMeta.SystemPrompt == "" && len(rtMeta.Tools) == 0 && len(rtMeta.ToolTimings) == 0 {
+		fileKey := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		if fileKey != sessionID {
+			rtMeta = a.loadRuntimeMeta(fileKey)
+		}
+	}
+
 	branch := resolveActiveBranch(entries, byID, opts.StoppedTurnID)
 
 	type activeTurn struct {
@@ -331,6 +526,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		currentProvider string
 		currentModel    string
 		reasoningEffort string
+		turnIdx         int
 	)
 
 	for _, e := range branch {
@@ -361,6 +557,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				if cur != nil {
 					cur.finalized = true
 				}
+				turnIdx++
 				userText := extractPiPlainText(msg.Content)
 				userID := e.ID
 				if userID == "" {
@@ -371,11 +568,13 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 						AgentName:       AgentName,
 						SessionID:       sessionID,
 						TurnID:          userID,
-						Name:            AgentName + ".turn",
+						Name:            fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 						CWD:             cwd,
 						StartTime:       ts,
 						UserInput:       userText,
+						SystemPrompt:    rtMeta.SystemPrompt,
 						ReasoningEffort: reasoningEffort,
+						ToolDefinitions: append([]ir.ToolDefinition(nil), rtMeta.Tools...),
 						LastSourceLine:  e.LineNo,
 					},
 					userEntryID:     userID,
@@ -443,7 +642,8 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 						CallID:    tc.ID,
 						Name:      tc.Name,
 						Arguments: tc.Arguments,
-						StartTime: endTime,
+						// StartTime is refined when toolResult arrives or via exact runtime tool_timings.
+						StartTime: time.Time{},
 					})
 					if tc.ID != "" {
 						cur.toolIndex[tc.ID] = idx
@@ -468,15 +668,32 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 				cur.turn.LastSourceLine = e.LineNo
 				output := extractPiPlainText(msg.Content)
 				callID := msg.ToolCallID
+				exactStart, exactEnd := lookupToolTiming(rtMeta, callID)
+				toolEnd := ts
+				if !exactEnd.IsZero() {
+					toolEnd = exactEnd
+				}
+				toolStart := exactStart
+				if toolStart.IsZero() {
+					// Fallback when no extension runtime timing is available:
+					// use the previous event timestamp (e.g. previous toolResult or assistant end),
+					// clamped to toolEnd so duration is never negative.
+					toolStart = cur.lastMessageTime
+					if toolStart.IsZero() || (!toolEnd.IsZero() && toolStart.After(toolEnd)) {
+						toolStart = toolEnd
+					}
+				}
+				if toolEnd.IsZero() || toolEnd.Before(toolStart) {
+					toolEnd = toolStart
+				}
 				if idx, ok := cur.toolIndex[callID]; ok {
 					cur.turn.ToolCalls[idx].Result = output
 					cur.turn.ToolCalls[idx].IsError = msg.IsError
 					if msg.IsError {
 						cur.turn.ToolCalls[idx].ErrorMessage = output
 					}
-					if !ts.IsZero() {
-						cur.turn.ToolCalls[idx].EndTime = ts
-					}
+					cur.turn.ToolCalls[idx].StartTime = toolStart
+					cur.turn.ToolCalls[idx].EndTime = toolEnd
 				} else if callID != "" || msg.ToolName != "" {
 					cur.turn.ToolCalls = append(cur.turn.ToolCalls, ir.ToolCall{
 						CallID:       callID,
@@ -484,8 +701,8 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 						Result:       output,
 						IsError:      msg.IsError,
 						ErrorMessage: condStr(msg.IsError, output),
-						StartTime:    cur.lastMessageTime,
-						EndTime:      ts,
+						StartTime:    toolStart,
+						EndTime:      toolEnd,
 					})
 				}
 				history = append(history, ir.Message{
@@ -493,9 +710,11 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					ToolCallID: callID,
 					Content:    output,
 				})
-				if !ts.IsZero() {
-					cur.lastMessageTime = ts
-					cur.turn.EndTime = ts
+				if !toolEnd.IsZero() {
+					cur.lastMessageTime = toolEnd
+					if toolEnd.After(cur.turn.EndTime) {
+						cur.turn.EndTime = toolEnd
+					}
 				}
 			}
 		}
@@ -736,4 +955,21 @@ func condStr(cond bool, s string) string {
 		return s
 	}
 	return ""
+}
+
+func lookupToolTiming(meta runtimeMeta, callID string) (start, end time.Time) {
+	if callID == "" || len(meta.ToolTimings) == 0 {
+		return time.Time{}, time.Time{}
+	}
+	t, ok := meta.ToolTimings[callID]
+	if !ok {
+		return time.Time{}, time.Time{}
+	}
+	if t.Start > 0 {
+		start = parseTimestamp(t.Start)
+	}
+	if t.End > 0 {
+		end = parseTimestamp(t.End)
+	}
+	return start, end
 }

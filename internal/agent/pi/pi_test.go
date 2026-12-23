@@ -67,7 +67,26 @@ func TestParseTreeSessionWithFork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ad := New()
+	ad := &Adapter{RuntimeDir: t.TempDir()}
+
+	// Simulate extension sending system_prompt, tools, and exact tool_timings on agent_end.
+	hookJSON := `{
+		"session_id": "sess-pi-1",
+		"transcript_path": "` + strings.ReplaceAll(sessionPath, `\`, `\\`) + `",
+		"leaf_id": "m4",
+		"cwd": "/repo/app",
+		"hook_event_name": "agent_end",
+		"system_prompt": "You are Pi, a concise coding agent.",
+		"tools": [
+			{"name": "read", "description": "Read a file", "parameters": {"type": "object"}}
+		],
+		"tool_timings": {
+			"tc_1": {"start": 1766451602800, "end": 1766451602950}
+		}
+	}`
+	if _, err := ad.ParseHookStdin([]byte(hookJSON)); err != nil {
+		t.Fatalf("ParseHookStdin failed: %v", err)
+	}
 
 	// Parse branch A by passing leaf_id = m4
 	resA, err := ad.ParseTranscriptWithOptions(sessionPath, agent.ParseOptions{StoppedTurnID: "m4"})
@@ -80,6 +99,15 @@ func TestParseTreeSessionWithFork(t *testing.T) {
 	turnA := resA.Turns[0]
 	if turnA.TurnID != "m1:m4" {
 		t.Fatalf("unexpected branch A TurnID: %q", turnA.TurnID)
+	}
+	if turnA.Name != "pi.turn #1" {
+		t.Fatalf("expected Name='pi.turn #1', got %q", turnA.Name)
+	}
+	if turnA.SystemPrompt != "You are Pi, a concise coding agent." {
+		t.Fatalf("unexpected SystemPrompt: %q", turnA.SystemPrompt)
+	}
+	if len(turnA.ToolDefinitions) != 1 || turnA.ToolDefinitions[0].Name != "read" {
+		t.Fatalf("unexpected ToolDefinitions: %+v", turnA.ToolDefinitions)
 	}
 	if turnA.FinalOutput != "Branch A answer" {
 		t.Fatalf("unexpected branch A FinalOutput: %q", turnA.FinalOutput)
@@ -95,6 +123,9 @@ func TestParseTreeSessionWithFork(t *testing.T) {
 	}
 	if turnA.ToolCalls[0].Result != "module example.com/app" {
 		t.Fatalf("unexpected ToolCall result: %+v", turnA.ToolCalls[0])
+	}
+	if dur := turnA.ToolCalls[0].EndTime.Sub(turnA.ToolCalls[0].StartTime).Milliseconds(); dur != 150 {
+		t.Fatalf("expected exact tool duration 150ms from runtime timings, got %dms", dur)
 	}
 
 	// Parse branch B by passing leaf_id = m5 (should get distinct TurnID and only branch B's answer)

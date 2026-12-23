@@ -417,6 +417,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		turns   []*activeTurn
 		cur     *activeTurn
 		history []ir.Message
+		turnIdx int
 	)
 
 	for i, msg := range messages {
@@ -433,6 +434,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 			if cur != nil {
 				cur.finalized = true
 			}
+			turnIdx++
 			userText := extractUserText(msg.Parts)
 			uid := msg.Info.ID
 			if uid == "" {
@@ -443,7 +445,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					AgentName:      AgentName,
 					SessionID:      sessionID,
 					TurnID:         uid,
-					Name:           AgentName + ".turn",
+					Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnIdx),
 					CWD:            cwd,
 					StartTime:      created,
 					UserInput:      userText,

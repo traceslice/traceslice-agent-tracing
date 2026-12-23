@@ -367,7 +367,7 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					AgentName:      AgentName,
 					SessionID:      sessionID,
 					TurnID:         turnID,
-					Name:           AgentName + ".turn",
+					Name:           fmt.Sprintf("%s.turn #%d", AgentName, turnCount),
 					CWD:            cwd,
 					StartTime:      ts,
 					UserInput:      userText,
