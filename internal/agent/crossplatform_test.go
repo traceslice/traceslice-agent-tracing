@@ -12,7 +12,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/grokbuild"
-	"github.com/traceslice/traceslice-agent-tracing/internal/agent/kimi"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/kimidesktop"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/pi"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
@@ -61,7 +61,7 @@ func TestHookAdaptersCrossPlatformPaths(t *testing.T) {
 			{name: "claude-code", adapter: &claudecode.Adapter{HomeDir: home}},
 			{name: "antigravity", adapter: &antigravity.Adapter{HomeDir: home}},
 			{name: "grok-build", adapter: &grokbuild.Adapter{HomeDir: home}},
-			{name: "kimi", adapter: &kimi.Adapter{HomeDir: home}},
+			{name: "kimi-desktop", adapter: kimidesktop.NewWithHome(home)},
 			{name: "opencode", adapter: &opencode.Adapter{HomeDir: home}, rawProcess: true},
 			{name: "pi", adapter: &pi.Adapter{HomeDir: home}, rawProcess: true},
 			{name: "workbuddy", adapter: workbuddy.NewWithHome(home)},

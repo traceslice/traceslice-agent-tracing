@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Code CLI (`kimi`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
 
 ## Why?
 
@@ -55,7 +55,7 @@ $env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | ie
 $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
 ```
 
-> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh`, `antigravity`, `grok-build`, `kimi`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
+> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
 
 ### Install or Upgrade CLI Only
 
@@ -158,7 +158,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 | Supported | **DeepSeek Harness** (`dsh`) | Native runtime OTel plugin (`@loongsuite/dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
 | Supported | **Grok Build** (`grok-build`, formerly Cursor) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop` via `~/.cursor/hooks.json`) + transcript merge (`hook-transcript`) |
-| Supported | **Kimi Code CLI** (`kimi`) | `Stop` Hook in `~/.kimi-code/config.toml` + `wire.jsonl` event stream (`hook-transcript`) |
+| Supported | **Kimi Desktop** (`kimi-desktop`) | `Stop` Hook in Kimi Desktop's embedded `kimi-code/home/config.toml` + `wire.jsonl` v1.5 stream (`hook-transcript`) |
 | Supported | **Pi** (`pi`) | Managed TS extension (`~/.pi/agent/extensions/traceslice-tracing.ts`) + tree-structured `session.jsonl` (`hook-transcript`) |
 | Supported | **OpenCode** (`opencode`) | Managed TS plugin (`~/.config/opencode/plugins/traceslice-tracing.ts`) on `session.idle` + session snapshot (`hook-transcript`) |
 | Supported | **WorkBuddy** (`workbuddy`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
