@@ -29,11 +29,39 @@
 
 ## 安装指南
 
-安装与接入是两个独立步骤：安装脚本仅负责下载、校验并安装 CLI，不会自动注册 Hook，也不要求输入 API Key。
+### 一条命令完成安装与接入（推荐）
 
-### 一键安装
+一条命令自动完成下载 CLI、引导配置凭据、注册 Agent Hook 与连通性校验，执行完即可开始上报轨迹：
 
-**macOS / Linux：**
+**macOS / Linux（交互式引导）：**
+
+```sh
+curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex
+```
+
+**macOS / Linux（无交互直连）：**
+
+```sh
+curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
+```
+
+**Windows（PowerShell 5.1 / 7+）：**
+
+```powershell
+# 交互式引导
+$env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | iex
+
+# 无交互直连
+$env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
+```
+
+> 将 `codex` 替换为任意已支持的 Agent 名称（如 `claude-code`、`dsh`、`antigravity`、`grok-build`、`kimi`、`pi`、`opencode`、`workbuddy`、`qoder-cn`、`zcode`）。Endpoint 默认指向 `https://cloud.traceslice.com`，私有化部署可通过 `--endpoint <url>`（或 `$env:TRACESLICE_OTLP_ENDPOINT`）指定。
+
+### 仅安装或升级 CLI
+
+不传 Agent 参数时，安装脚本仅下载并安装/升级二进制，不会修改任何 Agent 的 Hook 配置：
+
+**macOS / Linux:**
 
 ```sh
 curl -fsSL https://www.traceslice.com/install.sh | sh
@@ -56,13 +84,13 @@ traceslice-agent-tracing --version
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
-$env:TRACESLICE_VERSION = "v0.1.0"
+$env:TRACESLICE_VERSION = "v0.0.1"
 irm https://www.traceslice.com/install.ps1 | iex
 ```
 

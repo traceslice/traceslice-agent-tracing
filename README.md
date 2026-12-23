@@ -29,9 +29,37 @@ No Go toolchain or external runtime is required to install or run the CLI.
 
 ## Installation
 
-Installation and agent connection are separate steps: the install script only installs the CLI binary (it does not register hooks or prompt for API keys).
+### One-Line Install & Connect (Recommended)
 
-### One-Line Install
+Download the CLI, configure your TraceSlice credentials, register agent hooks, and verify connectivity in a single command:
+
+**macOS / Linux (interactive prompt):**
+
+```sh
+curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex
+```
+
+**macOS / Linux (non-interactive, copy & paste):**
+
+```sh
+curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
+```
+
+**Windows (PowerShell 5.1 / 7+):**
+
+```powershell
+# Interactive prompt
+$env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | iex
+
+# Non-interactive
+$env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
+```
+
+> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh`, `antigravity`, `grok-build`, `kimi`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
+
+### Install or Upgrade CLI Only
+
+Run the installer without an agent argument to install or upgrade only the binary without touching agent hooks:
 
 **macOS / Linux:**
 
@@ -56,13 +84,13 @@ traceslice-agent-tracing --version
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-$env:TRACESLICE_VERSION = "v0.1.0"
+$env:TRACESLICE_VERSION = "v0.0.1"
 irm https://www.traceslice.com/install.ps1 | iex
 ```
 

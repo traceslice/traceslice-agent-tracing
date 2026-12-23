@@ -2,8 +2,17 @@
 # TraceSlice Agent Tracing installer for macOS and Linux.
 #
 # Usage:
+#   # Install or upgrade CLI only:
 #   curl -fsSL https://www.traceslice.com/install.sh | sh
-#   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+#
+#   # Install and connect an agent (interactive setup):
+#   curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex
+#
+#   # Install and connect an agent (non-interactive, one-line copy/paste):
+#   curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
+#
+#   # Pin version or custom directory:
+#   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
 #   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
 #
 # Wrapped in main() so a partial download over curl | sh never runs incomplete logic.
@@ -12,7 +21,9 @@ set -eu
 
 REPO="traceslice/traceslice-agent-tracing"
 BIN_NAME="traceslice-agent-tracing"
+DEFAULT_ENDPOINT="https://cloud.traceslice.com"
 TMP_DIR=""
+TTY_ECHO_DISABLED=0
 
 log() {
     printf '%s\n' "$*"
@@ -28,6 +39,10 @@ die() {
 }
 
 cleanup() {
+    if [ "${TTY_ECHO_DISABLED:-0}" -eq 1 ] && has_cmd stty; then
+        stty echo </dev/tty 2>/dev/null || true
+        TTY_ECHO_DISABLED=0
+    fi
     if [ -n "${TMP_DIR:-}" ] && [ -d "${TMP_DIR}" ]; then
         rm -rf "${TMP_DIR}"
     fi
@@ -207,7 +222,138 @@ print_path_hint() {
     log "  \"${_dir}/${BIN_NAME}\" --version"
 }
 
+read_existing_config_field() {
+    _field="$1"
+    _cfg_dir="${TRACESLICE_CONFIG_DIR:-${HOME}/.traceslice}"
+    _cfg_file="${_cfg_dir}/config.json"
+    if [ ! -f "${_cfg_file}" ]; then
+        return 0
+    fi
+    sed -n "s/^[[:space:]]*\"${_field}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "${_cfg_file}" | head -n 1
+}
+
+prompt_tty_secret() {
+    _prompt="$1"
+    _val=""
+    printf '%s' "${_prompt}" >/dev/tty
+    if has_cmd stty; then
+        stty -echo </dev/tty 2>/dev/null || true
+        TTY_ECHO_DISABLED=1
+    fi
+    if ! IFS= read -r _val </dev/tty; then
+        _val=""
+    fi
+    if has_cmd stty; then
+        stty echo </dev/tty 2>/dev/null || true
+        TTY_ECHO_DISABLED=0
+    fi
+    printf '\n' >/dev/tty
+    printf '%s' "${_val}"
+}
+
+prompt_tty_line() {
+    _prompt="$1"
+    _val=""
+    printf '%s' "${_prompt}" >/dev/tty
+    if ! IFS= read -r _val </dev/tty; then
+        _val=""
+    fi
+    printf '%s' "${_val}"
+}
+
+run_connect_flow() {
+    _bin="$1"
+    _agent="$2"
+    shift 2
+
+    _has_api_key_flag=0
+    _has_endpoint_flag=0
+    for _arg in "$@"; do
+        case "${_arg}" in
+            --api-key|--api-key=*|-api-key|-api-key=*)
+                _has_api_key_flag=1
+                ;;
+            --endpoint|--endpoint=*|-endpoint|-endpoint=*)
+                _has_endpoint_flag=1
+                ;;
+        esac
+    done
+
+    _existing_key="$(read_existing_config_field "api_key")"
+    _existing_ep="$(read_existing_config_field "endpoint")"
+    _default_ep="${_existing_ep:-${DEFAULT_ENDPOINT}}"
+
+    _env_key="${TRACESLICE_API_KEY:-}"
+    _env_ep="${TRACESLICE_OTLP_ENDPOINT:-}"
+
+    _final_key=""
+    _final_ep=""
+    _interactive=0
+
+    if [ "${_has_api_key_flag}" -eq 0 ] && [ -z "${_env_key}" ]; then
+        if [ -n "${_existing_key}" ]; then
+            log ""
+            log "Reusing existing TraceSlice credentials from ${TRACESLICE_CONFIG_DIR:-${HOME}/.traceslice}/config.json."
+        elif (: </dev/tty >/dev/tty) 2>/dev/null; then
+            _interactive=1
+            log ""
+            log "Configuring TraceSlice for agent '${_agent}'..."
+            _final_key="$(prompt_tty_secret "TraceSlice API Key: ")"
+            if [ -z "${_final_key}" ]; then
+                die "API Key is required. Re-run with --api-key <key> or run '${_bin} connect ${_agent} --api-key <key>'."
+            fi
+        else
+            die "API Key is required in non-interactive mode. Pass --api-key <key> or set TRACESLICE_API_KEY."
+        fi
+    elif [ "${_has_api_key_flag}" -eq 0 ] && [ -n "${_env_key}" ]; then
+        _final_key="${_env_key}"
+    fi
+
+    if [ "${_has_endpoint_flag}" -eq 0 ] && [ -z "${_env_ep}" ] && [ "${_interactive}" -eq 1 ]; then
+        _input_ep="$(prompt_tty_line "TraceSlice Endpoint [${_default_ep}]: ")"
+        if [ -n "${_input_ep}" ]; then
+            _final_ep="${_input_ep}"
+        fi
+    elif [ "${_has_endpoint_flag}" -eq 0 ] && [ -n "${_env_ep}" ]; then
+        _final_ep="${_env_ep}"
+    fi
+
+    if [ -n "${_final_key}" ]; then
+        set -- "$@" --api-key "${_final_key}"
+    fi
+    if [ -n "${_final_ep}" ]; then
+        set -- "$@" --endpoint "${_final_ep}"
+    fi
+
+    log ""
+    log "Connecting ${_agent}..."
+    "${_bin}" connect "${_agent}" "$@"
+}
+
 main() {
+    CONNECT_AGENT=""
+    if [ "$#" -gt 0 ]; then
+        case "$1" in
+            connect)
+                shift
+                if [ "$#" -eq 0 ]; then
+                    die "Missing agent name after 'connect'. Example: curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex"
+                fi
+                CONNECT_AGENT="$1"
+                shift
+                ;;
+            -*)
+                die "Expected an agent name as the first argument (e.g. 'codex', 'claude-code'). Got: '$1'"
+                ;;
+            *)
+                CONNECT_AGENT="$1"
+                shift
+                ;;
+        esac
+    elif [ -n "${TRACESLICE_AGENT:-}" ]; then
+        CONNECT_AGENT="${TRACESLICE_AGENT}"
+    fi
+
     if ! has_cmd tar; then
         die "'tar' is required to extract the release archive."
     fi
@@ -312,13 +458,16 @@ main() {
         print_path_hint "${INSTALL_DIR}"
     fi
 
-    log ""
-    log "Next steps — connect your AI agent and verify setup:"
-    log "  ${BIN_NAME} connect codex \\"
-    log "    --endpoint https://<your-traceslice-host>:4318 \\"
-    log "    --api-key <your-write-api-key>"
-    log ""
-    log "  ${BIN_NAME} doctor"
+    if [ -n "${CONNECT_AGENT}" ]; then
+        run_connect_flow "${TARGET_BIN}" "${CONNECT_AGENT}" "$@"
+    else
+        log ""
+        log "Next steps — connect your AI agent and verify setup:"
+        log "  ${BIN_NAME} connect codex \\"
+        log "    --api-key <your-write-api-key>"
+        log ""
+        log "  ${BIN_NAME} doctor"
+    fi
 }
 
 main "$@"

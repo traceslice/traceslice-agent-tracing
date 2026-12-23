@@ -13,17 +13,138 @@
     irm https://www.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_VERSION = "v0.1.0"; irm https://www.traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | iex
+
+.EXAMPLE
+    $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
+
+.EXAMPLE
+    $env:TRACESLICE_VERSION = "v0.0.1"; irm https://www.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
     $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice"; irm https://www.traceslice.com/install.ps1 | iex
 #>
 
+param(
+    [string]$Agent = $env:TRACESLICE_AGENT,
+    [string]$ApiKey = $env:TRACESLICE_API_KEY,
+    [string]$Endpoint = $env:TRACESLICE_OTLP_ENDPOINT,
+    [string]$Version = $env:TRACESLICE_VERSION,
+    [string]$InstallDir = $env:TRACESLICE_INSTALL_DIR,
+    [string]$DownloadBaseUrl = $env:TRACESLICE_DOWNLOAD_BASE_URL
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Read-ExistingConfig {
+    $cfgDir = if (-not [string]::IsNullOrWhiteSpace($env:TRACESLICE_CONFIG_DIR)) {
+        $env:TRACESLICE_CONFIG_DIR
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Join-Path -Path $env:USERPROFILE -ChildPath ".traceslice"
+    } else {
+        $null
+    }
+
+    if ([string]::IsNullOrWhiteSpace($cfgDir)) {
+        return $null
+    }
+
+    $cfgFile = Join-Path -Path $cfgDir -ChildPath "config.json"
+    if (-not (Test-Path -LiteralPath $cfgFile -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        return (Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
+function Read-SecretPrompt {
+    param([string]$Prompt)
+    $secure = Read-Host -Prompt $Prompt -AsSecureString
+    if ($null -eq $secure) {
+        return ""
+    }
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    } finally {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
+
+function Invoke-TraceSliceConnect {
+    param(
+        [string]$BinaryPath,
+        [string]$AgentName,
+        [string]$ApiKeyValue,
+        [string]$EndpointValue
+    )
+
+    $defaultEndpoint = "https://cloud.traceslice.com"
+    $existing = Read-ExistingConfig
+    $existingKey = ""
+    $existingEndpoint = ""
+    if ($null -ne $existing) {
+        if ($existing.PSObject.Properties.Match("api_key").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($existing.api_key)) {
+            $existingKey = $existing.api_key.Trim()
+        }
+        if ($existing.PSObject.Properties.Match("endpoint").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($existing.endpoint)) {
+            $existingEndpoint = $existing.endpoint.Trim()
+        }
+    }
+
+    $promptDefaultEp = if (-not [string]::IsNullOrWhiteSpace($existingEndpoint)) { $existingEndpoint } else { $defaultEndpoint }
+    $finalKey = if (-not [string]::IsNullOrWhiteSpace($ApiKeyValue)) { $ApiKeyValue.Trim() } else { "" }
+    $finalEp = if (-not [string]::IsNullOrWhiteSpace($EndpointValue)) { $EndpointValue.Trim() } else { "" }
+    $interactive = $false
+
+    if ([string]::IsNullOrWhiteSpace($finalKey)) {
+        if (-not [string]::IsNullOrWhiteSpace($existingKey)) {
+            Write-Host ""
+            Write-Host "Reusing existing TraceSlice credentials from local config."
+        } else {
+            $interactive = $true
+            Write-Host ""
+            Write-Host "Configuring TraceSlice for agent '$AgentName'..."
+            $finalKey = (Read-SecretPrompt -Prompt "TraceSlice API Key").Trim()
+            if ([string]::IsNullOrWhiteSpace($finalKey)) {
+                throw "API Key is required. Set `$env:TRACESLICE_API_KEY or run '$BinaryPath connect $AgentName --api-key <key>'."
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($finalEp) -and $interactive) {
+        $inputEp = Read-Host -Prompt "TraceSlice Endpoint [$promptDefaultEp]"
+        if (-not [string]::IsNullOrWhiteSpace($inputEp)) {
+            $finalEp = $inputEp.Trim()
+        }
+    }
+
+    $connectArgs = @("connect", $AgentName)
+    if (-not [string]::IsNullOrWhiteSpace($finalKey)) {
+        $connectArgs += @("--api-key", $finalKey)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($finalEp)) {
+        $connectArgs += @("--endpoint", $finalEp)
+    }
+
+    Write-Host ""
+    Write-Host "Connecting $AgentName..."
+    & $BinaryPath @connectArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to connect '$AgentName' (exit code $LASTEXITCODE)."
+    }
+}
+
 function Install-TraceSlice {
     param(
+        [string]$Agent = $env:TRACESLICE_AGENT,
+        [string]$ApiKey = $env:TRACESLICE_API_KEY,
+        [string]$Endpoint = $env:TRACESLICE_OTLP_ENDPOINT,
         [string]$Version = $env:TRACESLICE_VERSION,
         [string]$InstallDir = $env:TRACESLICE_INSTALL_DIR,
         [string]$DownloadBaseUrl = $env:TRACESLICE_DOWNLOAD_BASE_URL
@@ -281,13 +402,16 @@ function Install-TraceSlice {
         Write-Host ""
         & $targetBin --version
 
-        Write-Host ""
-        Write-Host "Next steps - connect your AI agent and verify setup:"
-        Write-Host "  $projectName connect codex ``"
-        Write-Host "    --endpoint https://<your-traceslice-host>:4318 ``"
-        Write-Host "    --api-key <your-write-api-key>"
-        Write-Host ""
-        Write-Host "  $projectName doctor"
+        if (-not [string]::IsNullOrWhiteSpace($Agent)) {
+            Invoke-TraceSliceConnect -BinaryPath $targetBin -AgentName $Agent.Trim() -ApiKeyValue $ApiKey -EndpointValue $Endpoint
+        } else {
+            Write-Host ""
+            Write-Host "Next steps - connect your AI agent and verify setup:"
+            Write-Host "  $projectName connect codex ``"
+            Write-Host "    --api-key <your-write-api-key>"
+            Write-Host ""
+            Write-Host "  $projectName doctor"
+        }
     } finally {
         if (Test-Path -LiteralPath $tempRoot) {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -295,4 +419,4 @@ function Install-TraceSlice {
     }
 }
 
-Install-TraceSlice
+Install-TraceSlice -Agent $Agent -ApiKey $ApiKey -Endpoint $Endpoint -Version $Version -InstallDir $InstallDir -DownloadBaseUrl $DownloadBaseUrl
