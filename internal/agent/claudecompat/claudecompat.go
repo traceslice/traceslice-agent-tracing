@@ -18,13 +18,14 @@ import (
 
 // Spec parameterizes a Claude-Hooks-compatible agent (WorkBuddy, Qoder CN, ZCode, etc.).
 type Spec struct {
-	AgentName      string   // e.g. "workbuddy", "qoder-cn", "zcode"
-	DirName        string   // e.g. ".workbuddy", ".qoder-cn", ".zcode"
-	ConfigFileName string   // e.g. "settings.json" or "config.json"
-	SearchSubdirs  []string // subdirs under ~/<DirName> to search for fallback *.jsonl transcripts
-	SetHooksEnable bool     // true for agents like zcode that also require hooks.enabled = true
-	ExtraNotes     []string // extra install hints (e.g. zcode hooks trust grant)
-	HomeDir        string   // test override for os.UserHomeDir()
+	AgentName       string   // e.g. "workbuddy", "qoder-cn", "zcode"
+	DirName         string   // e.g. ".workbuddy", ".qoder-cn", ".zcode"
+	ConfigFileName  string   // e.g. "settings.json" or "config.json"
+	SearchSubdirs   []string // subdirs under ~/<DirName> to search for fallback *.jsonl transcripts
+	DefaultProvider string   // fallback provider when model name doesn't match a known vendor (empty omits provider)
+	SetHooksEnable  bool     // true for agents like zcode that also require hooks.enabled = true
+	ExtraNotes      []string // extra install hints (e.g. zcode hooks trust grant)
+	HomeDir         string   // test override for os.UserHomeDir()
 }
 
 // Adapter implements agent.TranscriptAdapter for any Claude-Hooks-compatible agent.
@@ -365,6 +366,8 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 		for j := range res.Turns[i].LLMCalls {
 			if p := inferProvider(res.Turns[i].LLMCalls[j].Model); p != "" {
 				res.Turns[i].LLMCalls[j].Provider = p
+			} else {
+				res.Turns[i].LLMCalls[j].Provider = a.spec.DefaultProvider
 			}
 		}
 	}

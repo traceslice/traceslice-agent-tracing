@@ -481,6 +481,17 @@ func (a *Adapter) ParseTranscriptWithOptions(path string, opts agent.ParseOption
 					CacheWrite: u.CacheCreationInputTokens,
 					Reasoning:  reasoningTokens,
 				}
+				if u.Credits != nil || u.ContextUsageRatio != nil {
+					if call.Metadata == nil {
+						call.Metadata = map[string]string{}
+					}
+					if u.Credits != nil {
+						call.Metadata["credits"] = strconv.FormatFloat(*u.Credits, 'f', -1, 64)
+					}
+					if u.ContextUsageRatio != nil {
+						call.Metadata["context_usage_ratio"] = strconv.FormatFloat(*u.ContextUsageRatio, 'f', -1, 64)
+					}
+				}
 			}
 
 			if len(call.Output) == 0 {
@@ -610,6 +621,8 @@ type claudeUsage struct {
 	CacheReadInputTokens     int64                     `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int64                     `json:"cache_creation_input_tokens"`
 	OutputTokensDetails      *claudeOutputTokenDetails `json:"output_tokens_details"`
+	Credits                  *float64                  `json:"credits"`
+	ContextUsageRatio        *float64                  `json:"context_usage_ratio"`
 }
 
 type claudeOutputTokenDetails struct {

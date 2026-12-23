@@ -153,3 +153,53 @@ func TestClaudeCompatPreservesThirdPartyHooksAndUnknownFields(t *testing.T) {
 		})
 	}
 }
+
+func TestQoderCNAutoModelProviderAndUsageMetadata(t *testing.T) {
+	home := t.TempDir()
+	transcript := strings.Join([]string{
+		`{"type":"user","uuid":"u1","sessionId":"s-qoder","timestamp":"2026-12-23T00:42:35.015Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}`,
+		`{"type":"assistant","uuid":"a1","sessionId":"s-qoder","timestamp":"2026-12-23T00:42:35.768Z","message":{"id":"m1","model":"auto","role":"assistant","content":[{"type":"text","text":"Hi!"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"credits":0.6891274535999999,"context_usage_ratio":0.119775}}}`,
+		`{"type":"user","uuid":"u2","sessionId":"s-qoder","timestamp":"2026-12-23T00:43:00.000Z","message":{"role":"user","content":[{"type":"text","text":"use qwen"}]}}`,
+		`{"type":"assistant","uuid":"a2","sessionId":"s-qoder","timestamp":"2026-12-23T00:43:02.000Z","message":{"id":"m2","model":"qwen3-coder-plus","role":"assistant","content":[{"type":"text","text":"Ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}}`,
+	}, "\n")
+	tp := filepath.Join(home, "qoder.jsonl")
+	if err := os.WriteFile(tp, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turns, err := qodercn.NewWithHome(home).ParseTranscript(tp)
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(turns))
+	}
+
+	call0 := turns[0].LLMCalls[0]
+	if call0.Provider != "qoder" {
+		t.Fatalf("expected provider=qoder for model=auto, got %q", call0.Provider)
+	}
+	if call0.Metadata["credits"] != "0.6891274535999999" {
+		t.Fatalf("expected credits metadata, got %v", call0.Metadata)
+	}
+	if call0.Metadata["context_usage_ratio"] != "0.119775" {
+		t.Fatalf("expected context_usage_ratio metadata, got %v", call0.Metadata)
+	}
+
+	call1 := turns[1].LLMCalls[0]
+	if call1.Provider != "alibaba" {
+		t.Fatalf("expected provider=alibaba for qwen3-coder-plus, got %q", call1.Provider)
+	}
+	if len(call1.Metadata) != 0 {
+		t.Fatalf("expected no credits/context_usage_ratio metadata when absent, got %v", call1.Metadata)
+	}
+
+	// Ensure other claudecompat adapters without DefaultProvider don't inherit claudecode's "anthropic" fallback.
+	wbTurns, err := workbuddy.NewWithHome(home).ParseTranscript(tp)
+	if err != nil {
+		t.Fatalf("workbuddy ParseTranscript: %v", err)
+	}
+	if wbTurns[0].LLMCalls[0].Provider != "" {
+		t.Fatalf("expected empty provider for unknown model without DefaultProvider, got %q", wbTurns[0].LLMCalls[0].Provider)
+	}
+}
