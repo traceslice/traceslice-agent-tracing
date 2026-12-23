@@ -43,7 +43,8 @@ func TestInstallCheckUninstallPreservesOtherPlugins(t *testing.T) {
 	if len(addedProfiles) != 2 || addedProfiles[0] != "web" || addedProfiles[1] != "headless" {
 		t.Fatalf("unexpected addedProfiles: %v", addedProfiles)
 	}
-	if !strings.Contains(res.ConfigPath, "web/cordis.patch.yml") || !strings.Contains(res.ConfigPath, "headless/cordis.patch.yml") {
+	configPath := filepath.ToSlash(res.ConfigPath)
+	if !strings.Contains(configPath, "web/cordis.patch.yml") || !strings.Contains(configPath, "headless/cordis.patch.yml") {
 		t.Fatalf("unexpected ConfigPath: %s", res.ConfigPath)
 	}
 

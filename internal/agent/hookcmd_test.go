@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -125,7 +124,7 @@ func TestFormatShellCommandExecutesInNativeShell(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmdStr := FormatShellCommand(script, "hook", "codex")
-		out, err := exec.Command("cmd.exe", "/d", "/s", "/c", cmdStr).CombinedOutput()
+		out, err := runNativeShellCommand(cmdStr)
 		if err != nil {
 			t.Fatalf("cmd.exe failed for %q: %v (%s)", cmdStr, err, string(out))
 		}
@@ -140,7 +139,7 @@ func TestFormatShellCommandExecutesInNativeShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmdStr := FormatShellCommand(script, "hook", "codex")
-	out, err := exec.Command("/bin/sh", "-c", cmdStr).CombinedOutput()
+	out, err := runNativeShellCommand(cmdStr)
 	if err != nil {
 		t.Fatalf("/bin/sh failed for %q: %v (%s)", cmdStr, err, string(out))
 	}
