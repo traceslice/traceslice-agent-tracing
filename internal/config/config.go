@@ -20,6 +20,7 @@ const (
 	EnvDisabled    = "TRACESLICE_DISABLED"
 
 	ProjectConfigFileName = ".traceslice.json"
+	DefaultEndpoint       = "https://cloud.traceslice.com"
 	DefaultTimeoutSeconds = 5
 	DefaultMaxAttrBytes   = 256 * 1024 // 256 KiB per content attribute to stay well below 1 MiB row budget
 )

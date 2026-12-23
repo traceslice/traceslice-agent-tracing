@@ -108,7 +108,7 @@ Supported agents: %s
 
 func runConnect(reg *agent.Registry, args []string) error {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: traceslice-agent-tracing connect <%s> --endpoint <url> --api-key <key>", strings.Join(reg.Names(), "|"))
+		return fmt.Errorf("usage: traceslice-agent-tracing connect <%s> [--endpoint <url>] --api-key <key>", strings.Join(reg.Names(), "|"))
 	}
 	ad, err := reg.Get(args[0])
 	if err != nil {
@@ -116,7 +116,7 @@ func runConnect(reg *agent.Registry, args []string) error {
 	}
 
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-	endpoint := fs.String("endpoint", "", "TraceSlice OTLP HTTP endpoint (e.g. https://ingest.traceslice.ai or http://127.0.0.1:4318)")
+	endpoint := fs.String("endpoint", "", fmt.Sprintf("TraceSlice OTLP HTTP endpoint (default: %s)", config.DefaultEndpoint))
 	apiKey := fs.String("api-key", "", "TraceSlice write-scope API key")
 	environment := fs.String("environment", "", "Optional deployment environment label (e.g. dev, prod)")
 	userID := fs.String("user-id", "", "Optional user ID attached to exported spans")
@@ -136,6 +136,8 @@ func runConnect(reg *agent.Registry, args []string) error {
 	}
 	if strings.TrimSpace(*endpoint) != "" {
 		cfg.Endpoint = strings.TrimSpace(*endpoint)
+	} else if strings.TrimSpace(cfg.Endpoint) == "" {
+		cfg.Endpoint = config.DefaultEndpoint
 	}
 	if strings.TrimSpace(*apiKey) != "" {
 		cfg.APIKey = strings.TrimSpace(*apiKey)
