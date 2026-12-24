@@ -15,7 +15,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/antigravity"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/claudecode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
-	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dsh"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dshdesktop"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/grokbuild"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/kimidesktop"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
@@ -35,7 +35,7 @@ func main() {
 		antigravity.New(),
 		claudecode.New(),
 		codex.New(),
-		dsh.New(),
+		dshdesktop.New(),
 		grokbuild.New(),
 		kimidesktop.New(),
 		opencode.New(),
@@ -122,8 +122,8 @@ func runConnect(reg *agent.Registry, args []string) error {
 	userID := fs.String("user-id", "", "Optional user ID attached to exported spans")
 	tagsFlag := fs.String("tags", "", "Optional comma-separated tags (e.g. team:infra,local)")
 	scope := fs.String("scope", "global", "Hook install scope: global or project")
-	profile := fs.String("profile", "", "Agent profile(s) for profile-based runtimes like dsh (default: web,headless)")
-	captureContent := fs.Bool("capture-content", true, "Capture prompt/response content in native OTel plugins (e.g. dsh)")
+	profile := fs.String("profile", "", "Agent profile(s) for profile-based runtimes like dsh-desktop (default: desktop)")
+	captureContent := fs.Bool("capture-content", true, "Capture prompt/response content in native OTel plugins (e.g. dsh-desktop)")
 	skipVerify := fs.Bool("skip-verify", false, "Skip live OTLP endpoint connectivity check")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -230,7 +230,7 @@ func runDisconnect(reg *agent.Registry, args []string) error {
 	}
 	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
 	scope := fs.String("scope", "global", "Hook install scope: global or project")
-	profile := fs.String("profile", "", "Agent profile(s) for profile-based runtimes like dsh (default: web,headless)")
+	profile := fs.String("profile", "", "Agent profile(s) for profile-based runtimes like dsh-desktop (default: desktop)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}

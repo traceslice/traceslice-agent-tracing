@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness Desktop (`dsh-desktop`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
 
 ## Why?
 
@@ -57,7 +57,7 @@ $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>
 
 > If older Windows PowerShell 5.1 reports a TLS/connection error (`The underlying connection was closed`), prepend `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;` before `irm`.
 
-> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
+> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh-desktop`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
 
 ### Install or Upgrade CLI Only
 
@@ -157,7 +157,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 | --- | --- | --- |
 | Supported | **OpenAI Codex** (`codex`) | Lifecycle Hook + Rollout JSONL transcript (`hook-transcript`) |
 | Supported | **Claude Code** (`claude-code`) | Lifecycle Hook + Session JSONL transcript (`hook-transcript`) |
-| Supported | **DeepSeek Harness** (`dsh`) | Embedded zero-dependency Cordis OTel plugin (`traceslice-dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
+| Supported | **DeepSeek Harness Desktop** (`dsh-desktop`) | Embedded zero-dependency Cordis OTel plugin (`~/.dsh/profiles/desktop/traceslice-dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
 | Supported | **Grok Build** (`grok-build`, formerly Cursor) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop` via `~/.cursor/hooks.json`) + transcript merge (`hook-transcript`) |
 | Supported | **Kimi Desktop** (`kimi-desktop`) | `Stop` Hook in Kimi Desktop's embedded `kimi-code/home/config.toml` + `wire.jsonl` v1.5 stream (`hook-transcript`) |
@@ -170,7 +170,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 
 ### Agent-Specific Runtime Notes
 
-- **DeepSeek Harness (`dsh`)**: Uses an embedded zero-dependency Cordis OTel plugin (`traceslice-dsh-plugin`) rather than a shell hook or external npm package. `connect dsh` extracts the plugin to `~/.traceslice/plugins/dsh`, installs it via `dsh plugin --profile <p> add file:...` when `dsh` is on `PATH`, and mounts it in `cordis.patch.yml`.
+- **DeepSeek Harness Desktop (`dsh-desktop`)**: Uses an embedded zero-dependency Cordis OTel plugin (`traceslice-dsh-plugin`) with no `dsh` CLI, `pnpm`, or npm dependency. `connect dsh-desktop` extracts the plugin into `~/.dsh/profiles/desktop/traceslice-dsh-plugin` and mounts `./traceslice-dsh-plugin/index.mjs` in `~/.dsh/profiles/desktop/cordis.patch.yml` via a Cordis `insert` patch entry. Restart DeepSeek Harness Desktop to activate.
 - **Grok Build (`grok-build`)**: Core transcript and hook-buffer collection has zero external dependencies. If `sqlite3` is available on `PATH`, the collector additionally enriches turns with model/timing/token metadata from Cursor/Grok Build's local `state.vscdb` (strictly fail-open when `sqlite3` is absent).
 
 ## Quick Start
@@ -186,11 +186,10 @@ traceslice-agent-tracing connect claude-code \
   --endpoint https://<your-traceslice-host>:4318 \
   --api-key <your-write-api-key>
 
-# Connect DeepSeek Harness (configures web & headless profiles by default)
-traceslice-agent-tracing connect dsh \
+# Connect DeepSeek Harness Desktop (configures ~/.dsh/profiles/desktop by default)
+traceslice-agent-tracing connect dsh-desktop \
   --endpoint https://<your-traceslice-host>:4318 \
-  --api-key <your-write-api-key> \
-  --profile web,headless
+  --api-key <your-write-api-key>
 
 # Check status and diagnose local setup
 traceslice-agent-tracing doctor

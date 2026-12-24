@@ -1,4 +1,4 @@
-package dsh
+package dshdesktop
 
 import (
 	"embed"
@@ -6,43 +6,43 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
-	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 )
 
 //go:embed plugin/*
 var embeddedPluginFS embed.FS
 
 const (
-	AgentName      = "dsh"
-	EnvDSHHome     = "DSH_HOME"
-	PluginPackage  = "traceslice-dsh-plugin"
-	ManagedEntryID = "traceslice-dsh-otel"
-	DefaultProfile = "web,headless"
+	AgentName           = "dsh-desktop"
+	EnvDSHHome          = "DSH_HOME"
+	PluginDirName       = "traceslice-dsh-plugin"
+	RelativePluginEntry = "./" + PluginDirName + "/index.mjs"
+	ManagedEntryID      = "traceslice-dsh-otel"
+	DefaultProfile      = "desktop"
 )
 
-// Adapter implements agent.Adapter for DeepSeek Harness (dsh) using Paradigm B (native runtime OTel plugin).
-// Instead of requiring an npm registry package, it extracts an embedded zero-dependency Cordis plugin
-// (`traceslice-dsh-plugin`) to a local directory, installs it via `dsh plugin --profile <p> add file:<dir>`,
-// and mounts it in `$DSH_HOME/profiles/<profile>/cordis.patch.yml` using a Cordis `insert` patch entry.
+// Adapter implements agent.Adapter for DeepSeek Harness Desktop (`dsh-desktop`) using Paradigm B
+// (native runtime OTel plugin).
+//
+// DeepSeek Harness Desktop manages `$DSH_HOME/profiles/desktop` (default `~/.dsh/profiles/desktop`)
+// exclusively via its Electron host and does not require a global `dsh` CLI on PATH. Because Cordis
+// resolves relative plugin paths anchored beside `cordis.patch.yml`, Install extracts the embedded
+// zero-dependency ESM plugin into `$DSH_HOME/profiles/<profile>/traceslice-dsh-plugin/` and mounts
+// `./traceslice-dsh-plugin/index.mjs` via an `insert` patch entry in `cordis.patch.yml` — with zero
+// npm, pnpm, or `dsh` CLI dependency.
 type Adapter struct {
 	// HomeDir overrides os.UserHomeDir() in tests (ignored if DSH_HOME env is set unless DSHHome is set).
 	HomeDir string
 	// DSHHome overrides $DSH_HOME directly in tests.
 	DSHHome string
-	// PluginDir overrides the local extraction directory (default ~/.traceslice/plugins/dsh) in tests.
-	PluginDir string
-	// RunPluginAdd overrides invoking `dsh plugin --profile <p> add <spec>` in tests.
-	RunPluginAdd func(profile, spec string) error
 }
 
-// New returns a DeepSeek Harness adapter.
+// New returns a DeepSeek Harness Desktop adapter.
 func New() *Adapter {
 	return &Adapter{}
 }
@@ -68,20 +68,6 @@ func (a *Adapter) dshHomeDir() (string, error) {
 	return filepath.Join(home, ".dsh"), nil
 }
 
-func (a *Adapter) pluginDir() (string, error) {
-	if a.PluginDir != "" {
-		return filepath.Abs(a.PluginDir)
-	}
-	if a.HomeDir != "" {
-		return filepath.Abs(filepath.Join(a.HomeDir, ".traceslice", "plugins", "dsh"))
-	}
-	cfgDir, err := config.Dir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Abs(filepath.Join(cfgDir, "plugins", "dsh"))
-}
-
 func parseProfiles(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		raw = DefaultProfile
@@ -96,7 +82,7 @@ func parseProfiles(raw string) []string {
 		}
 	}
 	if len(out) == 0 {
-		return []string{"web", "headless"}
+		return []string{DefaultProfile}
 	}
 	return out
 }
@@ -104,11 +90,11 @@ func parseProfiles(raw string) []string {
 // extractEmbeddedPlugin writes the embedded plugin files into dir, overwriting any previous version.
 func extractEmbeddedPlugin(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create dsh plugin dir %s: %w", dir, err)
+		return fmt.Errorf("create dsh-desktop plugin dir %s: %w", dir, err)
 	}
 	entries, err := fs.ReadDir(embeddedPluginFS, "plugin")
 	if err != nil {
-		return fmt.Errorf("read embedded dsh plugin: %w", err)
+		return fmt.Errorf("read embedded dsh-desktop plugin: %w", err)
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -131,47 +117,36 @@ func extractEmbeddedPlugin(dir string) error {
 	return nil
 }
 
-// Install extracts the embedded `traceslice-dsh-plugin` locally, registers it with each target
-// dsh profile via `dsh plugin --profile <p> add file:<dir>`, and writes the TraceSlice OTLP
-// configuration into `$DSH_HOME/profiles/<profile>/cordis.patch.yml` as an `insert` patch entry.
+// Install extracts the embedded `traceslice-dsh-plugin` alongside each target profile's
+// `cordis.patch.yml` (default: `$DSH_HOME/profiles/desktop`) and mounts it via a Cordis
+// `insert` patch entry using the relative path `./traceslice-dsh-plugin/index.mjs`.
 func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
-		return agent.InstallResult{}, errors.New("otlp endpoint is required for dsh")
+		return agent.InstallResult{}, errors.New("otlp endpoint is required for dsh-desktop")
 	}
 	if strings.TrimSpace(opts.APIKey) == "" {
-		return agent.InstallResult{}, errors.New("api key is required for dsh")
+		return agent.InstallResult{}, errors.New("api key is required for dsh-desktop")
 	}
 
 	dshHome, err := a.dshHomeDir()
 	if err != nil {
 		return agent.InstallResult{}, err
 	}
-	pluginDir, err := a.pluginDir()
-	if err != nil {
-		return agent.InstallResult{}, err
-	}
-	if err := extractEmbeddedPlugin(pluginDir); err != nil {
-		return agent.InstallResult{}, err
-	}
-	pluginSpec := "file:" + filepath.ToSlash(pluginDir)
-
 	profiles := parseProfiles(opts.Profile)
 
 	var paths []string
 	var notes []string
-	notes = append(notes, fmt.Sprintf("Extracted embedded %s to %s.", PluginPackage, pluginDir))
-
 	for _, profile := range profiles {
-		pluginErr := a.ensurePluginInstalled(profile, pluginSpec)
-
-		patchPath := filepath.Join(dshHome, "profiles", profile, "cordis.patch.yml")
-		if err := os.MkdirAll(filepath.Dir(patchPath), 0o755); err != nil {
-			return agent.InstallResult{}, fmt.Errorf("create dsh profile dir %s: %w", profile, err)
+		profileDir := filepath.Join(dshHome, "profiles", profile)
+		pluginDir := filepath.Join(profileDir, PluginDirName)
+		if err := extractEmbeddedPlugin(pluginDir); err != nil {
+			return agent.InstallResult{}, err
 		}
 
+		patchPath := filepath.Join(profileDir, "cordis.patch.yml")
 		entry := map[string]any{
 			"id":   ManagedEntryID,
-			"name": PluginPackage,
+			"name": RelativePluginEntry,
 			"config": map[string]any{
 				"endpoint":    opts.Endpoint,
 				"serviceName": AgentName,
@@ -185,38 +160,39 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 			return agent.InstallResult{}, err
 		}
 		paths = append(paths, patchPath)
-
-		if pluginErr != nil {
-			notes = append(notes, fmt.Sprintf("Profile %q config written to %s; run `dsh plugin --profile %s add %s` to install the plugin package (%v).",
-				profile, patchPath, profile, pluginSpec, pluginErr))
-		} else {
-			notes = append(notes, fmt.Sprintf("Installed %s and wrote OTLP config for profile %q (%s).", PluginPackage, profile, patchPath))
-		}
+		notes = append(notes, fmt.Sprintf("Installed embedded plugin to %s and updated %s.", pluginDir, patchPath))
 	}
 
-	notes = append(notes, fmt.Sprintf("Verify with: dsh --profile %s --dump-config | grep %s", profiles[0], PluginPackage))
+	notes = append(notes, "Restart DeepSeek Harness Desktop (if currently running) to activate the tracing plugin.")
 	return agent.InstallResult{
 		ConfigPath: strings.Join(paths, ", "),
 		Notes:      notes,
 	}, nil
 }
 
-// Uninstall removes our managed OTLP entry from `$DSH_HOME/profiles/<profile>/cordis.patch.yml`.
+// Uninstall removes our managed OTLP entry from `$DSH_HOME/profiles/<profile>/cordis.patch.yml`
+// and cleans up the extracted `traceslice-dsh-plugin` directory.
 func (a *Adapter) Uninstall(opts agent.InstallOptions) error {
 	dshHome, err := a.dshHomeDir()
 	if err != nil {
 		return err
 	}
 	for _, profile := range parseProfiles(opts.Profile) {
-		patchPath := filepath.Join(dshHome, "profiles", profile, "cordis.patch.yml")
+		profileDir := filepath.Join(dshHome, "profiles", profile)
+		patchPath := filepath.Join(profileDir, "cordis.patch.yml")
 		if err := removeCordisPatch(patchPath); err != nil {
 			return err
+		}
+		pluginDir := filepath.Join(profileDir, PluginDirName)
+		if err := os.RemoveAll(pluginDir); err != nil {
+			return fmt.Errorf("remove plugin dir %s: %w", pluginDir, err)
 		}
 	}
 	return nil
 }
 
-// Check verifies whether any configured dsh profile contains our managed OTLP plugin entry.
+// Check verifies whether any configured dsh-desktop profile contains both our managed OTLP patch
+// entry and the extracted plugin entrypoint file.
 func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	dshHome, err := a.dshHomeDir()
 	if err != nil {
@@ -226,44 +202,28 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	var configured []string
 	var paths []string
 	for _, profile := range profiles {
-		patchPath := filepath.Join(dshHome, "profiles", profile, "cordis.patch.yml")
+		profileDir := filepath.Join(dshHome, "profiles", profile)
+		patchPath := filepath.Join(profileDir, "cordis.patch.yml")
+		pluginEntry := filepath.Join(profileDir, PluginDirName, "index.mjs")
 		ok, err := hasCordisPatch(patchPath)
 		if err == nil && ok {
-			configured = append(configured, profile)
-			paths = append(paths, patchPath)
+			if _, statErr := os.Stat(pluginEntry); statErr == nil {
+				configured = append(configured, profile)
+				paths = append(paths, patchPath)
+			}
 		}
 	}
 	if len(configured) == 0 {
 		return agent.CheckResult{
-			ConfigPath: filepath.Join(dshHome, "profiles"),
+			ConfigPath: filepath.Join(dshHome, "profiles", profiles[0], "cordis.patch.yml"),
 			Detail:     "native OTel plugin not configured",
 		}
 	}
 	return agent.CheckResult{
 		Installed:  true,
 		ConfigPath: strings.Join(paths, ", "),
-		Detail:     fmt.Sprintf("native OTel plugin configured for profiles: %s", strings.Join(configured, ", ")),
+		Detail:     fmt.Sprintf("native OTel plugin configured for profile(s): %s", strings.Join(configured, ", ")),
 	}
-}
-
-func (a *Adapter) ensurePluginInstalled(profile, spec string) error {
-	if a.RunPluginAdd != nil {
-		return a.RunPluginAdd(profile, spec)
-	}
-	bin, err := exec.LookPath("dsh")
-	if err != nil {
-		return errors.New("`dsh` CLI not found in PATH")
-	}
-	cmd := exec.Command(bin, "plugin", "--profile", profile, "add", spec)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("%w: %s", err, msg)
-		}
-		return err
-	}
-	return nil
 }
 
 // --- cordis.patch.yml helpers ---
@@ -271,8 +231,8 @@ func (a *Adapter) ensurePluginInstalled(profile, spec string) error {
 // In DeepSeek Harness, a profile's `cordis.patch.yml` is a list of Cordis loader patches:
 //   - Bare objects `{ id: ..., config: ... }` patch an *existing* entry by id.
 //   - Objects `{ insert: [ { id: ..., name: ..., config: ... } ] }` append *new* entries.
-// We mount `traceslice-dsh-otel` inside an `insert` patch item, while preserving all other
-// user patches and cleaning up any legacy top-level `traceslice-dsh-otel` entries.
+// Inserted relative plugin paths (e.g. `./traceslice-dsh-plugin/index.mjs`) are anchored beside
+// `cordis.patch.yml`, so no pnpm or `dsh` CLI installation step is required.
 
 func readCordisPatch(path string) ([]map[string]any, error) {
 	data, err := os.ReadFile(path)
@@ -344,7 +304,6 @@ func upsertCordisPatch(path string, entry map[string]any) error {
 	var kept []map[string]any
 	replaced := false
 	for _, item := range items {
-		// Drop any legacy top-level managed entry (from versions prior to `insert:` support).
 		if id, _ := item["id"].(string); id == ManagedEntryID {
 			continue
 		}
@@ -388,11 +347,8 @@ func removeCordisPatch(path string) error {
 					filtered = append(filtered, sub)
 				}
 			}
-			if len(filtered) == 0 {
-				// Drop the insert block if it only held our managed entry (and no other fields).
-				if len(item) == 1 {
-					continue
-				}
+			if len(filtered) == 0 && len(item) == 1 {
+				continue
 			}
 			item["insert"] = filtered
 		}

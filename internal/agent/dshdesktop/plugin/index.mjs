@@ -183,7 +183,7 @@ export function apply(ctx, rawConfig = {}) {
   const serviceName =
     typeof config.serviceName === "string" && config.serviceName.trim()
       ? config.serviceName.trim()
-      : "dsh";
+      : "dsh-desktop";
   const captureContent = config.captureContent !== false;
   const maxAttrBytes =
     Number.isInteger(config.maxAttrBytes) && config.maxAttrBytes > 0

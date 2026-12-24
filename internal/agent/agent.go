@@ -25,7 +25,7 @@ type InstallOptions struct {
 	ProjectDir     string // used when Scope == "project"
 	Endpoint       string // normalized OTLP /v1/traces endpoint (used by native-otel agents)
 	APIKey         string // TraceSlice write-scope API key (used by native-otel agents)
-	Profile        string // optional agent profile(s), e.g. "web,headless" for dsh
+	Profile        string // optional agent profile(s), e.g. "desktop" for dsh-desktop
 	CaptureContent bool   // whether native-otel plugins should capture prompt/response content
 }
 
