@@ -21,6 +21,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/pi"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/traecn"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/collector"
@@ -41,6 +42,7 @@ func main() {
 		opencode.New(),
 		pi.New(),
 		qodercn.New(),
+		traecn.New(),
 		workbuddy.New(),
 		zcode.New(),
 	)

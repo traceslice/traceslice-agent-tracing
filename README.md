@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness Desktop (`dsh-desktop`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness Desktop (`dsh-desktop`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, **Trae CN (`trae-cn`)**, and **ZCode**.
 
 ## Why?
 
@@ -57,7 +57,7 @@ $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>
 
 > If older Windows PowerShell 5.1 reports a TLS/connection error (`The underlying connection was closed`), prepend `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;` before `irm`.
 
-> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh-desktop`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
+> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh-desktop`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `trae-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
 
 ### Install or Upgrade CLI Only
 
@@ -165,6 +165,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 | Supported | **OpenCode** (`opencode`) | Managed TS plugin (`~/.config/opencode/plugins/traceslice-tracing.ts`) on `session.idle` + session snapshot (`hook-transcript`) |
 | Supported | **WorkBuddy** (`workbuddy`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Supported | **Qoder CN** (`qoder-cn`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
+| Supported | **Trae CN** (`trae-cn`) | Multi-hook event buffer (`UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `Stop` via `~/.trae-cn/hooks.json`, `hook-transcript`) |
 | Supported | **ZCode** (`zcode`) | Claude-compatible `Stop` Hook + local transcript (`hook-transcript`) |
 | Planned | **Enterprise HTTP Hook agents** (e.g., QwenWork / Qoder HTTP hooks) | Webhook receiver → OTLP bridge |
 
@@ -172,6 +173,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 
 - **DeepSeek Harness Desktop (`dsh-desktop`)**: Uses an embedded zero-dependency Cordis OTel plugin (`traceslice-dsh-plugin`) with no `dsh` CLI, `pnpm`, or npm dependency. `connect dsh-desktop` extracts the plugin into `~/.dsh/profiles/desktop/traceslice-dsh-plugin` and mounts `./traceslice-dsh-plugin/index.mjs` in `~/.dsh/profiles/desktop/cordis.patch.yml` via a Cordis `insert` patch entry. Restart DeepSeek Harness Desktop to activate.
 - **Grok Build (`grok-build`)**: Core transcript and hook-buffer collection has zero external dependencies. If `sqlite3` is available on `PATH`, the collector additionally enriches turns with model/timing/token metadata from Cursor/Grok Build's local `state.vscdb` (strictly fail-open when `sqlite3` is absent).
+- **Trae CN (`trae-cn`, tested on v3.4.44)**: After running `connect trae-cn`, open Trae CN **Settings → Hooks**, enable **已配置的 Hooks** (Configured Hooks), and set **Hooks 命令运行方式** (Hook Execution Mode) to **本地自动运行** (Run Automatically Locally). If `sqlite3` is on `PATH`, the selected model name is read in read-only mode from `globalStorage/state.vscdb`. Note that Trae CN currently does not expose token usage, system prompt, or full available tool definitions.
 
 ## Quick Start
 

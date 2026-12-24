@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing**（`traceslice-agent-tracing`）是一个轻量的 Go 单二进制本地轨迹采集器，用于采集各类 AI 编程与办公 Agent 的本地执行轨迹，并以标准 **OpenTelemetry（OTLP）GenAI** 语义规范上报至 [TraceSlice](https://github.com/traceslice)（或任意兼容 OTLP 的后端）。
 
-> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness Desktop（`dsh-desktop`）**、**Grok Build**（原 Cursor）、**Antigravity**、**Kimi Desktop（`kimi-desktop`）**、**Pi（`pi`）**、**OpenCode（`opencode`）**、**WorkBuddy**、**Qoder CN** 与 **ZCode**。
+> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness Desktop（`dsh-desktop`）**、**Grok Build**（原 Cursor）、**Antigravity**、**Kimi Desktop（`kimi-desktop`）**、**Pi（`pi`）**、**OpenCode（`opencode`）**、**WorkBuddy**、**Qoder CN**、**Trae CN（`trae-cn`）** 与 **ZCode**。
 
 ## 为什么做这个工具？
 
@@ -57,7 +57,7 @@ $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>
 
 > 若老版本 Windows PowerShell 5.1 报错 `基础连接已经关闭: 发送时发生错误`，请在 `irm` 前加上 `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;`。
 
-> 将 `codex` 替换为任意已支持的 Agent 名称（如 `claude-code`、`dsh-desktop`、`antigravity`、`grok-build`、`kimi-desktop`、`pi`、`opencode`、`workbuddy`、`qoder-cn`、`zcode`）。Endpoint 默认指向 `https://cloud.traceslice.com`，私有化部署可通过 `--endpoint <url>`（或 `$env:TRACESLICE_OTLP_ENDPOINT`）指定。
+> 将 `codex` 替换为任意已支持的 Agent 名称（如 `claude-code`、`dsh-desktop`、`antigravity`、`grok-build`、`kimi-desktop`、`pi`、`opencode`、`workbuddy`、`qoder-cn`、`trae-cn`、`zcode`）。Endpoint 默认指向 `https://cloud.traceslice.com`，私有化部署可通过 `--endpoint <url>`（或 `$env:TRACESLICE_OTLP_ENDPOINT`）指定。
 
 ### 仅安装或升级 CLI
 
@@ -165,6 +165,7 @@ irm https://dl.traceslice.com/install.ps1 | iex
 | 已支持 | **OpenCode**（`opencode`） | 托管 TS 插件（`~/.config/opencode/plugins/traceslice-tracing.ts`）监听 `session.idle` + 会话快照（`hook-transcript`） |
 | 已支持 | **WorkBuddy**（`workbuddy`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 已支持 | **Qoder CN**（`qoder-cn`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
+| 已支持 | **Trae CN**（`trae-cn`） | 多 Hook 事件缓冲（通过 `~/.trae-cn/hooks.json` 注册 `UserPromptSubmit`/`PreToolUse`/`PostToolUse`/`PostToolUseFailure`/`Stop`，`hook-transcript`） |
 | 已支持 | **ZCode**（`zcode`） | 兼容 Claude 规范的 `Stop` Hook + 本地轨迹（`hook-transcript`） |
 | 规划中 | **企业级 HTTP Hook 类 Agent**（如千问办公、Qoder HTTP Hook） | Webhook 接收端 → OTLP 桥接 |
 
@@ -172,6 +173,7 @@ irm https://dl.traceslice.com/install.ps1 | iex
 
 - **DeepSeek Harness Desktop（`dsh-desktop`）**：采用内置零依赖 Cordis OTel 插件（`traceslice-dsh-plugin`），**无需安装 `dsh` CLI、`pnpm` 或 npm 包**。`connect dsh-desktop` 会将插件释放到 `~/.dsh/profiles/desktop/traceslice-dsh-plugin`，并在 `~/.dsh/profiles/desktop/cordis.patch.yml` 中以相对路径 `./traceslice-dsh-plugin/index.mjs` 挂载；重启 DeepSeek Harness 桌面端即可生效。
 - **Grok Build（`grok-build`）**：核心轨迹与 Hook 事件缓冲采集零外部依赖；若本机 `PATH` 中安装了 `sqlite3` CLI，还会以只读方式读取本地 `state.vscdb` 补充模型、耗时与 Token 元数据（缺少 `sqlite3` 时自动降级，不影响正常上报）。
+- **Trae CN（`trae-cn`，实测版本 3.4.44）**：执行 `connect trae-cn` 后，需在 Trae CN 的 **设置 → Hooks** 中开启「**已配置的 Hooks**」，并将「**Hooks 命令运行方式**」设置为「**本地自动运行**」。若本机 `PATH` 中有 `sqlite3`，会以只读方式从 `globalStorage/state.vscdb` 补充模型名。注：受 Trae CN 当前版本机制限制，暂无法采集 Token 用量、系统提示词与完整可用工具定义。
 
 ## 快速开始
 

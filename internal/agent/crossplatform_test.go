@@ -16,6 +16,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/pi"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/qodercn"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/traecn"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/workbuddy"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/zcode"
 )
@@ -66,6 +67,7 @@ func TestHookAdaptersCrossPlatformPaths(t *testing.T) {
 			{name: "pi", adapter: &pi.Adapter{HomeDir: home}, rawProcess: true},
 			{name: "workbuddy", adapter: workbuddy.NewWithHome(home)},
 			{name: "qoder-cn", adapter: qodercn.NewWithHome(home)},
+			{name: "trae-cn", adapter: traecn.NewWithHome(home)},
 			{name: "zcode", adapter: zcode.NewWithHome(home), rawProcess: true},
 		}
 	}
