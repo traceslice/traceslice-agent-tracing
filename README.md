@@ -157,7 +157,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 | --- | --- | --- |
 | Supported | **OpenAI Codex** (`codex`) | Lifecycle Hook + Rollout JSONL transcript (`hook-transcript`) |
 | Supported | **Claude Code** (`claude-code`) | Lifecycle Hook + Session JSONL transcript (`hook-transcript`) |
-| Supported | **DeepSeek Harness** (`dsh`) | Native runtime OTel plugin (`@loongsuite/dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
+| Supported | **DeepSeek Harness** (`dsh`) | Embedded zero-dependency Cordis OTel plugin (`traceslice-dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
 | Supported | **Grok Build** (`grok-build`, formerly Cursor) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop` via `~/.cursor/hooks.json`) + transcript merge (`hook-transcript`) |
 | Supported | **Kimi Desktop** (`kimi-desktop`) | `Stop` Hook in Kimi Desktop's embedded `kimi-code/home/config.toml` + `wire.jsonl` v1.5 stream (`hook-transcript`) |
@@ -170,7 +170,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 
 ### Agent-Specific Runtime Notes
 
-- **DeepSeek Harness (`dsh`)**: Uses native OTel plugin mode rather than a shell hook. `connect dsh` writes `cordis.patch.yml` and runs `dsh plugin --profile <p> add @loongsuite/dsh-plugin` if the `dsh` CLI is available on `PATH`.
+- **DeepSeek Harness (`dsh`)**: Uses an embedded zero-dependency Cordis OTel plugin (`traceslice-dsh-plugin`) rather than a shell hook or external npm package. `connect dsh` extracts the plugin to `~/.traceslice/plugins/dsh`, installs it via `dsh plugin --profile <p> add file:...` when `dsh` is on `PATH`, and mounts it in `cordis.patch.yml`.
 - **Grok Build (`grok-build`)**: Core transcript and hook-buffer collection has zero external dependencies. If `sqlite3` is available on `PATH`, the collector additionally enriches turns with model/timing/token metadata from Cursor/Grok Build's local `state.vscdb` (strictly fail-open when `sqlite3` is absent).
 
 ## Quick Start

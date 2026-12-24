@@ -1,8 +1,10 @@
 package dsh
 
 import (
+	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,26 +13,33 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
+	"github.com/traceslice/traceslice-agent-tracing/internal/config"
 )
+
+//go:embed plugin/*
+var embeddedPluginFS embed.FS
 
 const (
 	AgentName      = "dsh"
 	EnvDSHHome     = "DSH_HOME"
-	PluginPackage  = "@loongsuite/dsh-plugin"
+	PluginPackage  = "traceslice-dsh-plugin"
 	ManagedEntryID = "traceslice-dsh-otel"
 	DefaultProfile = "web,headless"
 )
 
 // Adapter implements agent.Adapter for DeepSeek Harness (dsh) using Paradigm B (native runtime OTel plugin).
-// Instead of parsing local transcript files, it configures `@loongsuite/dsh-plugin` in
-// `$DSH_HOME/profiles/<profile>/cordis.patch.yml` so dsh exports standard OTel GenAI spans directly to TraceSlice.
+// Instead of requiring an npm registry package, it extracts an embedded zero-dependency Cordis plugin
+// (`traceslice-dsh-plugin`) to a local directory, installs it via `dsh plugin --profile <p> add file:<dir>`,
+// and mounts it in `$DSH_HOME/profiles/<profile>/cordis.patch.yml` using a Cordis `insert` patch entry.
 type Adapter struct {
 	// HomeDir overrides os.UserHomeDir() in tests (ignored if DSH_HOME env is set unless DSHHome is set).
 	HomeDir string
 	// DSHHome overrides $DSH_HOME directly in tests.
 	DSHHome string
-	// RunPluginAdd overrides invoking `dsh plugin --profile <p> add @loongsuite/dsh-plugin` in tests.
-	RunPluginAdd func(profile string) error
+	// PluginDir overrides the local extraction directory (default ~/.traceslice/plugins/dsh) in tests.
+	PluginDir string
+	// RunPluginAdd overrides invoking `dsh plugin --profile <p> add <spec>` in tests.
+	RunPluginAdd func(profile, spec string) error
 }
 
 // New returns a DeepSeek Harness adapter.
@@ -59,6 +68,20 @@ func (a *Adapter) dshHomeDir() (string, error) {
 	return filepath.Join(home, ".dsh"), nil
 }
 
+func (a *Adapter) pluginDir() (string, error) {
+	if a.PluginDir != "" {
+		return filepath.Abs(a.PluginDir)
+	}
+	if a.HomeDir != "" {
+		return filepath.Abs(filepath.Join(a.HomeDir, ".traceslice", "plugins", "dsh"))
+	}
+	cfgDir, err := config.Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(filepath.Join(cfgDir, "plugins", "dsh"))
+}
+
 func parseProfiles(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		raw = DefaultProfile
@@ -78,8 +101,39 @@ func parseProfiles(raw string) []string {
 	return out
 }
 
-// Install writes the TraceSlice OTLP configuration into `$DSH_HOME/profiles/<profile>/cordis.patch.yml`
-// and attempts to install `@loongsuite/dsh-plugin` via the `dsh` CLI if available on PATH.
+// extractEmbeddedPlugin writes the embedded plugin files into dir, overwriting any previous version.
+func extractEmbeddedPlugin(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create dsh plugin dir %s: %w", dir, err)
+	}
+	entries, err := fs.ReadDir(embeddedPluginFS, "plugin")
+	if err != nil {
+		return fmt.Errorf("read embedded dsh plugin: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := embeddedPluginFS.ReadFile("plugin/" + entry.Name())
+		if err != nil {
+			return fmt.Errorf("read embedded plugin/%s: %w", entry.Name(), err)
+		}
+		dst := filepath.Join(dir, entry.Name())
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			return fmt.Errorf("write temp %s: %w", dst, err)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("commit %s: %w", dst, err)
+		}
+	}
+	return nil
+}
+
+// Install extracts the embedded `traceslice-dsh-plugin` locally, registers it with each target
+// dsh profile via `dsh plugin --profile <p> add file:<dir>`, and writes the TraceSlice OTLP
+// configuration into `$DSH_HOME/profiles/<profile>/cordis.patch.yml` as an `insert` patch entry.
 func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return agent.InstallResult{}, errors.New("otlp endpoint is required for dsh")
@@ -92,11 +146,24 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 	if err != nil {
 		return agent.InstallResult{}, err
 	}
+	pluginDir, err := a.pluginDir()
+	if err != nil {
+		return agent.InstallResult{}, err
+	}
+	if err := extractEmbeddedPlugin(pluginDir); err != nil {
+		return agent.InstallResult{}, err
+	}
+	pluginSpec := "file:" + filepath.ToSlash(pluginDir)
+
 	profiles := parseProfiles(opts.Profile)
 
 	var paths []string
 	var notes []string
+	notes = append(notes, fmt.Sprintf("Extracted embedded %s to %s.", PluginPackage, pluginDir))
+
 	for _, profile := range profiles {
+		pluginErr := a.ensurePluginInstalled(profile, pluginSpec)
+
 		patchPath := filepath.Join(dshHome, "profiles", profile, "cordis.patch.yml")
 		if err := os.MkdirAll(filepath.Dir(patchPath), 0o755); err != nil {
 			return agent.InstallResult{}, fmt.Errorf("create dsh profile dir %s: %w", profile, err)
@@ -119,15 +186,15 @@ func (a *Adapter) Install(opts agent.InstallOptions) (agent.InstallResult, error
 		}
 		paths = append(paths, patchPath)
 
-		if err := a.ensurePluginInstalled(profile); err != nil {
+		if pluginErr != nil {
 			notes = append(notes, fmt.Sprintf("Profile %q config written to %s; run `dsh plugin --profile %s add %s` to install the plugin package (%v).",
-				profile, patchPath, profile, PluginPackage, err))
+				profile, patchPath, profile, pluginSpec, pluginErr))
 		} else {
 			notes = append(notes, fmt.Sprintf("Installed %s and wrote OTLP config for profile %q (%s).", PluginPackage, profile, patchPath))
 		}
 	}
 
-	notes = append(notes, fmt.Sprintf("Verify with: dsh --profile %s --dump-config | grep loongsuite", profiles[0]))
+	notes = append(notes, fmt.Sprintf("Verify with: dsh --profile %s --dump-config | grep %s", profiles[0], PluginPackage))
 	return agent.InstallResult{
 		ConfigPath: strings.Join(paths, ", "),
 		Notes:      notes,
@@ -179,15 +246,15 @@ func (a *Adapter) Check(opts agent.InstallOptions) agent.CheckResult {
 	}
 }
 
-func (a *Adapter) ensurePluginInstalled(profile string) error {
+func (a *Adapter) ensurePluginInstalled(profile, spec string) error {
 	if a.RunPluginAdd != nil {
-		return a.RunPluginAdd(profile)
+		return a.RunPluginAdd(profile, spec)
 	}
 	bin, err := exec.LookPath("dsh")
 	if err != nil {
 		return errors.New("`dsh` CLI not found in PATH")
 	}
-	cmd := exec.Command(bin, "plugin", "--profile", profile, "add", PluginPackage)
+	cmd := exec.Command(bin, "plugin", "--profile", profile, "add", spec)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -200,6 +267,12 @@ func (a *Adapter) ensurePluginInstalled(profile string) error {
 }
 
 // --- cordis.patch.yml helpers ---
+//
+// In DeepSeek Harness, a profile's `cordis.patch.yml` is a list of Cordis loader patches:
+//   - Bare objects `{ id: ..., config: ... }` patch an *existing* entry by id.
+//   - Objects `{ insert: [ { id: ..., name: ..., config: ... } ] }` append *new* entries.
+// We mount `traceslice-dsh-otel` inside an `insert` patch item, while preserving all other
+// user patches and cleaning up any legacy top-level `traceslice-dsh-otel` entries.
 
 func readCordisPatch(path string) ([]map[string]any, error) {
 	data, err := os.ReadFile(path)
@@ -227,6 +300,8 @@ func writeCordisPatch(path string, items []map[string]any) error {
 		if err != nil {
 			return fmt.Errorf("marshal %s: %w", path, err)
 		}
+	} else {
+		data = []byte("[]\n")
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
@@ -239,23 +314,58 @@ func writeCordisPatch(path string, items []map[string]any) error {
 	return nil
 }
 
+func extractInsertList(item map[string]any) ([]map[string]any, bool) {
+	raw, ok := item["insert"]
+	if !ok || raw == nil {
+		return nil, false
+	}
+	switch list := raw.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(list))
+		for _, elem := range list {
+			if m, ok := elem.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out, true
+	case []map[string]any:
+		return list, true
+	default:
+		return nil, false
+	}
+}
+
 func upsertCordisPatch(path string, entry map[string]any) error {
 	items, err := readCordisPatch(path)
 	if err != nil {
 		return err
 	}
+
+	var kept []map[string]any
 	replaced := false
-	for i, item := range items {
+	for _, item := range items {
+		// Drop any legacy top-level managed entry (from versions prior to `insert:` support).
 		if id, _ := item["id"].(string); id == ManagedEntryID {
-			items[i] = entry
-			replaced = true
-			break
+			continue
 		}
+		if ins, ok := extractInsertList(item); ok {
+			for i, sub := range ins {
+				if id, _ := sub["id"].(string); id == ManagedEntryID {
+					ins[i] = entry
+					replaced = true
+					break
+				}
+			}
+			item["insert"] = ins
+		}
+		kept = append(kept, item)
 	}
 	if !replaced {
-		items = append(items, entry)
+		kept = append(kept, map[string]any{
+			"insert": []map[string]any{entry},
+		})
 	}
-	return writeCordisPatch(path, items)
+	return writeCordisPatch(path, kept)
 }
 
 func removeCordisPatch(path string) error {
@@ -268,9 +378,25 @@ func removeCordisPatch(path string) error {
 	}
 	var kept []map[string]any
 	for _, item := range items {
-		if id, _ := item["id"].(string); id != ManagedEntryID {
-			kept = append(kept, item)
+		if id, _ := item["id"].(string); id == ManagedEntryID {
+			continue
 		}
+		if ins, ok := extractInsertList(item); ok {
+			var filtered []map[string]any
+			for _, sub := range ins {
+				if id, _ := sub["id"].(string); id != ManagedEntryID {
+					filtered = append(filtered, sub)
+				}
+			}
+			if len(filtered) == 0 {
+				// Drop the insert block if it only held our managed entry (and no other fields).
+				if len(item) == 1 {
+					continue
+				}
+			}
+			item["insert"] = filtered
+		}
+		kept = append(kept, item)
 	}
 	return writeCordisPatch(path, kept)
 }
@@ -281,8 +407,12 @@ func hasCordisPatch(path string) (bool, error) {
 		return false, err
 	}
 	for _, item := range items {
-		if id, _ := item["id"].(string); id == ManagedEntryID {
-			return true, nil
+		if ins, ok := extractInsertList(item); ok {
+			for _, sub := range ins {
+				if id, _ := sub["id"].(string); id == ManagedEntryID {
+					return true, nil
+				}
+			}
 		}
 	}
 	return false, nil

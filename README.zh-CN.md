@@ -157,7 +157,7 @@ irm https://dl.traceslice.com/install.ps1 | iex
 | --- | --- | --- |
 | 已支持 | **OpenAI Codex**（`codex`） | 生命周期 Hook + 本地 Rollout JSONL 轨迹（`hook-transcript`） |
 | 已支持 | **Claude Code**（`claude-code`） | 生命周期 Hook + 本地 Session JSONL 轨迹（`hook-transcript`） |
-| 已支持 | **DeepSeek Harness**（`dsh`） | 运行时原生 OTel 插件（通过 `cordis.patch.yml` 配置 `@loongsuite/dsh-plugin`，`native-otel`） |
+| 已支持 | **DeepSeek Harness**（`dsh`） | 内置零依赖 Cordis OTel 插件（通过 `cordis.patch.yml` 挂载 `traceslice-dsh-plugin`，`native-otel`） |
 | 已支持 | **Antigravity**（`antigravity`） | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl`（`hook-transcript`） |
 | 已支持 | **Grok Build**（`grok-build`，原 Cursor） | 多 Hook 事件缓冲（通过 `~/.cursor/hooks.json` 注册 `beforeSubmitPrompt`/`after*`/`stop`）+ 轨迹合并（`hook-transcript`） |
 | 已支持 | **Kimi Desktop**（`kimi-desktop`） | Kimi 桌面端内嵌 `kimi-code/home/config.toml` `Stop` Hook + `wire.jsonl` v1.5 事件流（`hook-transcript`） |
@@ -170,7 +170,7 @@ irm https://dl.traceslice.com/install.ps1 | iex
 
 ### 部分 Agent 的额外运行时依赖说明
 
-- **DeepSeek Harness（`dsh`）**：采用原生 OTel 插件模式而非 Shell Hook。`connect dsh` 会写入 `cordis.patch.yml`，并在 `PATH` 中存在 `dsh` CLI 时自动执行 `dsh plugin --profile <p> add @loongsuite/dsh-plugin`。
+- **DeepSeek Harness（`dsh`）**：采用内置零依赖 Cordis OTel 插件（`traceslice-dsh-plugin`），不依赖 npm 注册表或 Shell Hook。`connect dsh` 会将插件释放到 `~/.traceslice/plugins/dsh`，在 `PATH` 中存在 `dsh` CLI 时自动执行 `dsh plugin --profile <p> add file:...`，并在 `cordis.patch.yml` 中以 `insert` 方式挂载配置。
 - **Grok Build（`grok-build`）**：核心轨迹与 Hook 事件缓冲采集零外部依赖；若本机 `PATH` 中安装了 `sqlite3` CLI，还会以只读方式读取本地 `state.vscdb` 补充模型、耗时与 Token 元数据（缺少 `sqlite3` 时自动降级，不影响正常上报）。
 
 ## 快速开始
