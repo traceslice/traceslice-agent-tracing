@@ -127,15 +127,6 @@ git push origin v0.1.0
   - `.github/workflows/release.yml` 在 GoReleaser 完成后自动上传安装包、`checksums.txt`、`latest.txt` 与安装脚本，并刷新 CDN 缓存。
   - `.github/workflows/sync-install-scripts.yml` 在 `main` 分支修改 `scripts/install.sh` 或 `scripts/install.ps1` 时自动同步到 OSS 并刷新 CDN。
 
-### 官网旧入口兼容（302 重定向）
-
-`www.traceslice.com` CDN 边缘脚本将历史入口 302 跳转到 `dl.traceslice.com`，兼容旧文档链接且不依赖 GitHub：
-
-| 入口 URL | 目标地址 |
-| --- | --- |
-| `https://www.traceslice.com/install.sh` | `https://dl.traceslice.com/install.sh` |
-| `https://www.traceslice.com/install.ps1` | `https://dl.traceslice.com/install.ps1` |
-
 > **兼容性注意**：修改安装脚本时必须保持与**当前最新已发布稳定版本**的包名格式（`traceslice-agent-tracing_<version>_<os>_<arch>.tar.gz` / `.zip`）及 `checksums.txt` 格式兼容。
 
 ## 7. 验证 GitHub Release 与安装脚本
