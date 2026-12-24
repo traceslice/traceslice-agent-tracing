@@ -81,6 +81,7 @@ function extractTextFromContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) {
     if (content && typeof content === "object") {
+      if (content.type === "reasoning" || content.type === "thinking") return "";
       if (typeof content.text === "string") return content.text;
       if (typeof content.content === "string") return content.content;
     }
@@ -91,10 +92,10 @@ function extractTextFromContent(content) {
     if (!block) continue;
     if (typeof block === "string") {
       parts.push(block);
+    } else if (block.type === "reasoning" || block.type === "thinking") {
+      continue;
     } else if (typeof block.text === "string") {
       parts.push(block.text);
-    } else if (block.type === "tool-call" || block.type === "tool_use") {
-      parts.push(`[tool_call:${block.name || "tool"}]`);
     } else if (block.type === "tool-result" || block.type === "tool_result") {
       const inner = extractTextFromContent(block.content);
       if (inner) parts.push(inner);
@@ -112,12 +113,89 @@ function normalizeMessages(rawMessages, systemText) {
   for (const msg of rawMessages) {
     if (!msg || typeof msg !== "object") continue;
     const role = typeof msg.role === "string" ? msg.role : "user";
-    const text = extractTextFromContent(msg.content);
-    if (text) {
-      out.push({ role, content: redactSecrets(text) });
+    const entry = { role };
+
+    if (typeof msg.toolCallId === "string" && msg.toolCallId) {
+      entry.tool_call_id = msg.toolCallId;
+    } else if (typeof msg.tool_call_id === "string" && msg.tool_call_id) {
+      entry.tool_call_id = msg.tool_call_id;
+    }
+
+    if (Array.isArray(msg.content)) {
+      const textParts = [];
+      const reasoningParts = [];
+      const calls = [];
+      for (const block of msg.content) {
+        if (!block) continue;
+        if (typeof block === "string") {
+          textParts.push(block);
+        } else if (block.type === "reasoning" || block.type === "thinking") {
+          if (typeof block.text === "string" && block.text) reasoningParts.push(block.text);
+        } else if (block.type === "tool-call" || block.type === "tool_use") {
+          let argsStr = "";
+          const rawArgs = block.arguments ?? block.input;
+          if (typeof rawArgs === "string") {
+            argsStr = rawArgs;
+          } else if (rawArgs !== undefined) {
+            try {
+              argsStr = JSON.stringify(rawArgs);
+            } catch {
+              argsStr = String(rawArgs);
+            }
+          }
+          calls.push({
+            ...(block.id ? { id: String(block.id) } : {}),
+            name: String(block.name || "tool"),
+            ...(argsStr ? { arguments: redactSecrets(argsStr) } : {}),
+          });
+        } else if (block.type === "tool-result" || block.type === "tool_result") {
+          if (!entry.tool_call_id && (block.toolCallId || block.tool_use_id || block.id)) {
+            entry.tool_call_id = String(block.toolCallId || block.tool_use_id || block.id);
+          }
+          const inner = extractTextFromContent(block.content);
+          if (inner) textParts.push(inner);
+        } else if (typeof block.text === "string" && block.text) {
+          textParts.push(block.text);
+        }
+      }
+      const text = textParts.join("\n").trim();
+      if (text) entry.content = redactSecrets(text);
+      const reasoning = reasoningParts.join("\n").trim();
+      if (reasoning) entry.reasoning = redactSecrets(reasoning);
+      if (calls.length > 0) entry.tool_calls = calls;
+    } else {
+      const text = extractTextFromContent(msg.content);
+      if (text) entry.content = redactSecrets(text);
+    }
+
+    if (entry.content || entry.reasoning || entry.tool_calls) {
+      out.push(entry);
     }
   }
   return out;
+}
+
+function normalizeFinishReason(reason) {
+  let raw = "";
+  if (typeof reason === "string") {
+    raw = reason.trim();
+  } else if (reason && typeof reason === "object" && typeof reason.kind === "string") {
+    raw = reason.kind.trim();
+  }
+  if (!raw) return "";
+  switch (raw) {
+    case "tool-calls":
+    case "tool_use":
+      return "tool_calls";
+    case "max-tokens":
+    case "max_tokens":
+      return "length";
+    case "end_turn":
+    case "stop_sequence":
+      return "stop";
+    default:
+      return raw;
+  }
 }
 
 function safeJSONString(val, maxBytes) {
@@ -217,6 +295,8 @@ export function apply(ctx, rawConfig = {}) {
   const inflight = new Set();
   // Active turns keyed by sessionId (or "__default__" fallback).
   const activeTurns = new Map();
+  // Fallback per-session 1-based turn counter when event.data.turn is absent.
+  const sessionTurnCounters = new Map();
   let lastActiveSessionId = "";
 
   function mergedTags() {
@@ -280,10 +360,23 @@ export function apply(ctx, rawConfig = {}) {
     ]);
   }
 
+  function nextTurnNumber(sessionId, explicitTurn) {
+    const key = sessionId || "__default__";
+    if (Number.isInteger(explicitTurn) && explicitTurn > 0) {
+      sessionTurnCounters.set(key, Math.max(sessionTurnCounters.get(key) || 0, explicitTurn));
+      return explicitTurn;
+    }
+    const next = (sessionTurnCounters.get(key) || 0) + 1;
+    sessionTurnCounters.set(key, next);
+    return next;
+  }
+
   function startTurn(sessionId, startMs, initial = {}) {
     const key = sessionId || "__default__";
+    const turnNumber = nextTurnNumber(sessionId, initial.turnNumber);
     const turn = {
       sessionId: sessionId || "",
+      turnNumber,
       traceId: hexId(16),
       rootSpanId: hexId(8),
       startMs: Number.isFinite(startMs) ? startMs : Date.now(),
@@ -363,10 +456,19 @@ export function apply(ctx, rawConfig = {}) {
       attrs.push(kvBool("traceslice.metadata.aborted", true));
     }
 
+    const turnNumber =
+      Number.isInteger(opts.turnNumber) && opts.turnNumber > 0
+        ? opts.turnNumber
+        : turn.turnNumber;
+    const rootName =
+      Number.isInteger(turnNumber) && turnNumber > 0
+        ? `${serviceName}.turn #${turnNumber}`
+        : `${serviceName}.turn`;
+
     const rootSpan = {
       traceId: turn.traceId,
       spanId: turn.rootSpanId,
-      name: `${serviceName}.turn`,
+      name: rootName,
       kind: 1, // SPAN_KIND_INTERNAL
       startTimeUnixNano: msToNanoString(turn.startMs),
       endTimeUnixNano: msToNanoString(end),
@@ -395,6 +497,7 @@ export function apply(ctx, rawConfig = {}) {
           finishTurn(sessionId, eventTime);
         }
         startTurn(sessionId, eventTime, {
+          turnNumber: typeof data.turn === "number" ? data.turn : undefined,
           cwd: session && typeof session.cwd === "string" ? session.cwd : "",
         });
       } else if (type === "user/message") {
@@ -420,6 +523,7 @@ export function apply(ctx, rawConfig = {}) {
         const reasonKind = data.reason && typeof data.reason.kind === "string" ? data.reason.kind : "";
         const aborted = reasonKind === "aborted" || reasonKind === "cancelled" || reasonKind === "interrupted";
         finishTurn(sessionId, eventTime, {
+          turnNumber: typeof data.turn === "number" ? data.turn : undefined,
           aborted,
           statusMessage: reasonKind || "",
         });
@@ -487,11 +591,13 @@ export function apply(ctx, rawConfig = {}) {
                 usage = chunk.usage;
               }
               break;
-            case "finish":
-              if (typeof chunk.reason === "string") {
-                finishReason = chunk.reason;
+            case "finish": {
+              const normalized = normalizeFinishReason(chunk.reason);
+              if (normalized) {
+                finishReason = normalized;
               }
               break;
+            }
             default:
               break;
           }
@@ -537,13 +643,24 @@ export function apply(ctx, rawConfig = {}) {
           }
         }
 
-        // Capture system prompt on active turn if not yet set.
-        if (turn && !turn.systemPrompt) {
-          if (typeof options?.system === "string" && options.system) {
-            turn.systemPrompt = options.system;
-          } else if (Array.isArray(options?.messages)) {
+        // Capture system prompt on active turn only from primary agent-loop calls
+        // (skip auxiliary one-shot calls such as session title generation or compaction,
+        // which carry `options.purpose` or pass a standalone `options.system` without tools).
+        const isAuxiliaryCall =
+          (typeof options?.purpose === "string" && options.purpose.trim() !== "") ||
+          (typeof options?.system === "string" &&
+            options.system.trim() !== "" &&
+            (!Array.isArray(options?.tools) || options.tools.length === 0));
+        if (typeof options?.purpose === "string" && options.purpose.trim() !== "") {
+          attrs.push(kvStr("traceslice.metadata.llm_purpose", options.purpose.trim()));
+        }
+        if (turn && !turn.systemPrompt && !isAuxiliaryCall) {
+          if (Array.isArray(options?.messages)) {
             const sys = options.messages.find((m) => m && m.role === "system");
             if (sys) turn.systemPrompt = extractTextFromContent(sys.content);
+          }
+          if (!turn.systemPrompt && typeof options?.system === "string" && options.system) {
+            turn.systemPrompt = options.system;
           }
         }
 
@@ -573,21 +690,42 @@ export function apply(ctx, rawConfig = {}) {
         }
 
         if (usage) {
-          if (usage.inputTokens > 0) attrs.push(kvInt("gen_ai.usage.input_tokens", usage.inputTokens));
-          if (usage.outputTokens > 0) attrs.push(kvInt("gen_ai.usage.output_tokens", usage.outputTokens));
+          const rawInput = typeof usage.inputTokens === "number" && usage.inputTokens > 0 ? usage.inputTokens : 0;
+          const output = typeof usage.outputTokens === "number" && usage.outputTokens > 0 ? usage.outputTokens : 0;
+          const cacheRead =
+            typeof usage.cacheReadTokens === "number" && usage.cacheReadTokens > 0
+              ? usage.cacheReadTokens
+              : 0;
+          const cacheWrite =
+            typeof usage.cacheWriteTokens === "number" && usage.cacheWriteTokens > 0
+              ? usage.cacheWriteTokens
+              : 0;
+          const reasoning =
+            typeof usage.reasoningTokens === "number" && usage.reasoningTokens > 0
+              ? usage.reasoningTokens
+              : 0;
+          // dsh-llm-deepseek reports non-cached inputTokens and adds cacheRead/cacheWrite into totalTokens.
+          // Convert to OTel GenAI inclusive input_tokens semantics (input includes cache_read + cache_write).
+          const isExclusiveInput =
+            cacheRead + cacheWrite > 0 &&
+            (usage.totalTokens === rawInput + output + cacheRead + cacheWrite || rawInput < cacheRead);
+          const inclusiveInput = isExclusiveInput ? rawInput + cacheRead + cacheWrite : rawInput;
           const total =
             typeof usage.totalTokens === "number" && usage.totalTokens > 0
               ? usage.totalTokens
-              : (usage.inputTokens || 0) + (usage.outputTokens || 0);
+              : inclusiveInput + output;
+
+          if (inclusiveInput > 0) attrs.push(kvInt("gen_ai.usage.input_tokens", inclusiveInput));
+          if (output > 0) attrs.push(kvInt("gen_ai.usage.output_tokens", output));
           if (total > 0) attrs.push(kvInt("gen_ai.usage.total_tokens", total));
-          if (usage.cacheReadTokens > 0) {
-            attrs.push(kvInt("gen_ai.usage.cache_read.input_tokens", usage.cacheReadTokens));
+          if (cacheRead > 0) {
+            attrs.push(kvInt("gen_ai.usage.cache_read.input_tokens", cacheRead));
           }
-          if (usage.cacheWriteTokens > 0) {
-            attrs.push(kvInt("gen_ai.usage.cache_write.input_tokens", usage.cacheWriteTokens));
+          if (cacheWrite > 0) {
+            attrs.push(kvInt("gen_ai.usage.cache_write.input_tokens", cacheWrite));
           }
-          if (usage.reasoningTokens > 0) {
-            attrs.push(kvInt("gen_ai.usage.reasoning.output_tokens", usage.reasoningTokens));
+          if (reasoning > 0) {
+            attrs.push(kvInt("gen_ai.usage.reasoning.output_tokens", reasoning));
           }
         }
 
