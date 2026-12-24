@@ -36,3 +36,55 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync release artifacts to Aliyun OSS and refresh CDN
+        if: ${{ env.ALIYUN_ACCESS_KEY_ID != '' && env.ALIYUN_ACCESS_KEY_SECRET != '' }}
+        env:
+          ALIYUN_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: traceslice-releases
+          OSS_REGION: cn-hangzhou
+          CDN_DOMAIN: dl.traceslice.com
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          curl -fsSL https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | sudo tar -xz -C /usr/local/bin
+          aliyun configure set \
+            --profile release \
+            --mode AK \
+            --region "${OSS_REGION}" \
+            --access-key-id "${ALIYUN_ACCESS_KEY_ID}" \
+            --access-key-secret "${ALIYUN_ACCESS_KEY_SECRET}"
+
+          # Upload immutable release archives and checksums.txt
+          for f in dist/*.tar.gz dist/*.zip dist/checksums.txt; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            aliyun --profile release oss cp "$f" "oss://${OSS_BUCKET}/agent-tracing/${RELEASE_TAG}/${base}" \
+              --region "${OSS_REGION}" \
+              --force \
+              --meta "Cache-Control:public, max-age=31536000, immutable"
+          done
+
+          # Upload latest.txt
+          printf '%s\n' "${RELEASE_TAG}" > dist/latest.txt
+          aliyun --profile release oss cp dist/latest.txt "oss://${OSS_BUCKET}/agent-tracing/latest.txt" \
+            --region "${OSS_REGION}" \
+            --force \
+            --meta "Cache-Control:public, max-age=60#Content-Type:text/plain; charset=utf-8"
+
+          # Upload installer scripts
+          aliyun --profile release oss cp scripts/install.sh "oss://${OSS_BUCKET}/install.sh" \
+            --region "${OSS_REGION}" \
+            --force \
+            --meta "Cache-Control:public, max-age=300#Content-Type:text/plain; charset=utf-8"
+          aliyun --profile release oss cp scripts/install.ps1 "oss://${OSS_BUCKET}/install.ps1" \
+            --region "${OSS_REGION}" \
+            --force \
+            --meta "Cache-Control:public, max-age=300#Content-Type:text/plain; charset=utf-8"
+
+          # Refresh mutable CDN objects
+          aliyun --profile release cdn RefreshObjectCaches \
+            --ObjectType File \
+            --ObjectPath "$(printf 'https://%s/agent-tracing/latest.txt\nhttps://%s/install.sh\nhttps://%s/install.ps1' "${CDN_DOMAIN}" "${CDN_DOMAIN}" "${CDN_DOMAIN}")"

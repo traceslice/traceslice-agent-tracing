@@ -36,24 +36,26 @@
 **macOS / Linux（交互式引导）：**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex
+curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex
 ```
 
 **macOS / Linux（无交互直连）：**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
+curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
 ```
 
 **Windows（PowerShell 5.1 / 7+）：**
 
 ```powershell
 # 交互式引导
-$env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | iex
+$env:TRACESLICE_AGENT = "codex"; irm https://dl.traceslice.com/install.ps1 | iex
 
 # 无交互直连
-$env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
+$env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://dl.traceslice.com/install.ps1 | iex
 ```
+
+> 若老版本 Windows PowerShell 5.1 报错 `基础连接已经关闭: 发送时发生错误`，请在 `irm` 前加上 `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;`。
 
 > 将 `codex` 替换为任意已支持的 Agent 名称（如 `claude-code`、`dsh`、`antigravity`、`grok-build`、`kimi-desktop`、`pi`、`opencode`、`workbuddy`、`qoder-cn`、`zcode`）。Endpoint 默认指向 `https://cloud.traceslice.com`，私有化部署可通过 `--endpoint <url>`（或 `$env:TRACESLICE_OTLP_ENDPOINT`）指定。
 
@@ -64,13 +66,13 @@ $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | sh
+curl -fsSL https://dl.traceslice.com/install.sh | sh
 ```
 
 **Windows（PowerShell 5.1 / 7+）：**
 
 ```powershell
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 安装完成后验证版本：
@@ -84,14 +86,14 @@ traceslice-agent-tracing --version
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
+curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
 $env:TRACESLICE_VERSION = "v0.0.1"
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 ### 自定义安装目录
@@ -101,14 +103,14 @@ irm https://www.traceslice.com/install.ps1 | iex
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
 $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice\bin"
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 ### 从 GitHub Releases 手动下载安装

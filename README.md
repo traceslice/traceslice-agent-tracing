@@ -36,24 +36,26 @@ Download the CLI, configure your TraceSlice credentials, register agent hooks, a
 **macOS / Linux (interactive prompt):**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex
+curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex
 ```
 
 **macOS / Linux (non-interactive, copy & paste):**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
+curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
 ```
 
 **Windows (PowerShell 5.1 / 7+):**
 
 ```powershell
 # Interactive prompt
-$env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | iex
+$env:TRACESLICE_AGENT = "codex"; irm https://dl.traceslice.com/install.ps1 | iex
 
 # Non-interactive
-$env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
+$env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://dl.traceslice.com/install.ps1 | iex
 ```
+
+> If older Windows PowerShell 5.1 reports a TLS/connection error (`The underlying connection was closed`), prepend `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;` before `irm`.
 
 > Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
 
@@ -64,13 +66,13 @@ Run the installer without an agent argument to install or upgrade only the binar
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | sh
+curl -fsSL https://dl.traceslice.com/install.sh | sh
 ```
 
 **Windows (PowerShell 5.1 / 7+):**
 
 ```powershell
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 Verify the installation:
@@ -84,14 +86,14 @@ traceslice-agent-tracing --version
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
+curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
 $env:TRACESLICE_VERSION = "v0.0.1"
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 ### Custom Install Directory
@@ -101,14 +103,14 @@ By default, macOS / Linux installs to `$HOME/.local/bin` (no `sudo` required) an
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
 $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice\bin"
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 ### Manual Installation from GitHub Releases

@@ -116,44 +116,27 @@ git push origin v0.1.0
 - 请在仓库 **Settings → Actions → General → Workflow permissions** 中确认允许 Actions 使用 `GITHUB_TOKEN` 创建 Release（使用 workflow 级 `permissions: contents: write` 即可）。
 - `.github/workflows/ci.yml` 仅声明 `permissions: contents: read`，在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上运行全量测试、GoReleaser snapshot 验证及安装脚本检查。
 
-## 6. 官网 302 重定向配置
+## 6. 自有 OSS / CDN 分发（`dl.traceslice.com`）
 
-官网由独立仓库维护，需配置以下两条 HTTP 302 重定向规则：
+为保障国内外用户免代理稳定安装，发布流程采用 **GitHub Releases + 阿里云 OSS/CDN（`dl.traceslice.com`）双发**，安装脚本默认优先从 `dl.traceslice.com` 下载，失败时自动回退到 GitHub Releases。
 
-| 官网入口 URL | 重定向目标（GitHub Raw） |
+- **OSS Bucket**：`oss://traceslice-releases`（`cn-hangzhou`，私有读写，仅允许 CDN 私有回源）
+- **CDN 域名**：`dl.traceslice.com`（全球加速，复用泛域名证书 `*.traceslice.com`）
+- **GitHub Secrets**：`ALIYUN_OSS_ACCESS_KEY_ID`、`ALIYUN_OSS_ACCESS_KEY_SECRET`（最小权限 RAM 子账号 `traceslice-release-uploader`，仅含 `traceslice-releases/*` 写入和 `dl.traceslice.com` 缓存刷新权限）
+- **自动同步**：
+  - `.github/workflows/release.yml` 在 GoReleaser 完成后自动上传安装包、`checksums.txt`、`latest.txt` 与安装脚本，并刷新 CDN 缓存。
+  - `.github/workflows/sync-install-scripts.yml` 在 `main` 分支修改 `scripts/install.sh` 或 `scripts/install.ps1` 时自动同步到 OSS 并刷新 CDN。
+
+### 官网旧入口兼容（302 重定向）
+
+`www.traceslice.com` CDN 边缘脚本将历史入口 302 跳转到 `dl.traceslice.com`，兼容旧文档链接且不依赖 GitHub：
+
+| 入口 URL | 目标地址 |
 | --- | --- |
-| `https://www.traceslice.com/install.sh` | `https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.sh` |
-| `https://www.traceslice.com/install.ps1` | `https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.ps1` |
+| `https://www.traceslice.com/install.sh` | `https://dl.traceslice.com/install.sh` |
+| `https://www.traceslice.com/install.ps1` | `https://dl.traceslice.com/install.ps1` |
 
-### Nginx 配置示例
-
-```nginx
-location = /install.sh {
-    return 302 https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.sh;
-}
-
-location = /install.ps1 {
-    return 302 https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.ps1;
-}
-```
-
-### 绕过官网直接从 GitHub Raw 测试安装
-
-在官网 302 规则尚未上线前，可以直接使用 GitHub Raw 地址测试：
-
-**macOS / Linux：**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.sh | sh
-```
-
-**Windows（PowerShell）：**
-
-```powershell
-irm https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/scripts/install.ps1 | iex
-```
-
-> **兼容性注意**：由于官网 302 指向 `main` 分支的 `scripts/install.sh` 和 `scripts/install.ps1`，修改安装脚本时必须保持与**当前最新已发布稳定版本**的包名格式（`traceslice-agent-tracing_<version>_<os>_<arch>.tar.gz` / `.zip`）及 `checksums.txt` 格式兼容。
+> **兼容性注意**：修改安装脚本时必须保持与**当前最新已发布稳定版本**的包名格式（`traceslice-agent-tracing_<version>_<os>_<arch>.tar.gz` / `.zip`）及 `checksums.txt` 格式兼容。
 
 ## 7. 验证 GitHub Release 与安装脚本
 
@@ -170,7 +153,7 @@ irm https://raw.githubusercontent.com/traceslice/traceslice-agent-tracing/main/s
 ```sh
 # 默认安装最新版本到临时目录（不污染本机环境）
 TMP_BIN="$(mktemp -d)"
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR="$TMP_BIN" sh
+curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR="$TMP_BIN" sh
 "$TMP_BIN/traceslice-agent-tracing" --version
 rm -rf "$TMP_BIN"
 ```
@@ -179,7 +162,7 @@ rm -rf "$TMP_BIN"
 
 ```powershell
 $env:TRACESLICE_INSTALL_DIR = Join-Path $env:TEMP "traceslice-verify"
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 & "$env:TRACESLICE_INSTALL_DIR\traceslice-agent-tracing.exe" --version
 Remove-Item $env:TRACESLICE_INSTALL_DIR -Recurse -Force
 ```
@@ -195,14 +178,14 @@ Remove-Item $env:TRACESLICE_INSTALL_DIR -Recurse -Force
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
+curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_VERSION=v0.1.0 sh
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
 $env:TRACESLICE_VERSION = "v0.1.0"
-irm https://www.traceslice.com/install.ps1 | iex
+irm https://dl.traceslice.com/install.ps1 | iex
 ```
 
 维护者也可以在 GitHub Releases 页面将有问题的版本标记为 Pre-release 或删除，使 `releases/latest` 重新指向之前的稳定版本。

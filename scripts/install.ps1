@@ -4,25 +4,26 @@
     Installs TraceSlice Agent Tracing (traceslice-agent-tracing) on Windows.
 
 .DESCRIPTION
-    Downloads the official Windows amd64 release archive from GitHub Releases,
-    verifies its SHA256 checksum, installs traceslice-agent-tracing.exe into
-    %LOCALAPPDATA%\TraceSlice\bin\ (by default), and adds the directory to the
-    current user's PATH without requiring Administrator privileges.
+    Downloads the official Windows amd64 release archive from TraceSlice CDN
+    (with automatic fallback to GitHub Releases), verifies its SHA256 checksum,
+    installs traceslice-agent-tracing.exe into %LOCALAPPDATA%\TraceSlice\bin\
+    (by default), and adds the directory to the current user's PATH without
+    requiring Administrator privileges.
 
 .EXAMPLE
-    irm https://www.traceslice.com/install.ps1 | iex
+    irm https://dl.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_AGENT = "codex"; irm https://www.traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_AGENT = "codex"; irm https://dl.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://www.traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>"; irm https://dl.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_VERSION = "v0.0.1"; irm https://www.traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_VERSION = "v0.0.1"; irm https://dl.traceslice.com/install.ps1 | iex
 
 .EXAMPLE
-    $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice"; irm https://www.traceslice.com/install.ps1 | iex
+    $env:TRACESLICE_INSTALL_DIR = "C:\Tools\TraceSlice"; irm https://dl.traceslice.com/install.ps1 | iex
 #>
 
 param(
@@ -153,6 +154,8 @@ function Install-TraceSlice {
     $repo = "traceslice/traceslice-agent-tracing"
     $binName = "traceslice-agent-tracing.exe"
     $projectName = "traceslice-agent-tracing"
+    $cdnBaseUrl = "https://dl.traceslice.com/agent-tracing"
+    $githubBaseUrl = "https://github.com/$repo/releases/download"
 
     # Ensure TLS 1.2 on Windows PowerShell 5.1
     try {
@@ -198,21 +201,39 @@ function Install-TraceSlice {
         if ([string]::IsNullOrWhiteSpace($Version)) {
             Write-Host "Fetching latest $projectName release..."
             $latestTag = $null
+
+            $latestTxtUrl = if (-not [string]::IsNullOrWhiteSpace($DownloadBaseUrl)) {
+                "$($DownloadBaseUrl.TrimEnd('/'))/latest.txt"
+            } else {
+                "$cdnBaseUrl/latest.txt"
+            }
+
             try {
-                $req = [System.Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
-                $req.AllowAutoRedirect = $true
-                $req.UserAgent = "traceslice-installer"
-                $resp = $req.GetResponse()
-                try {
-                    $finalUri = $resp.ResponseUri.AbsoluteUri
-                    if ($finalUri -match "/releases/tag/([^/?#]+)") {
-                        $latestTag = $Matches[1]
-                    }
-                } finally {
-                    $resp.Close()
+                $latestResp = Invoke-RestMethod -Uri $latestTxtUrl -Headers @{ "User-Agent" = "traceslice-installer" }
+                if ($latestResp -is [string] -and -not [string]::IsNullOrWhiteSpace($latestResp)) {
+                    $latestTag = $latestResp.Trim()
                 }
             } catch {
-                # Fallback to GitHub Releases API
+                # Fallback to GitHub Releases
+            }
+
+            if ([string]::IsNullOrWhiteSpace($latestTag)) {
+                try {
+                    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
+                    $req.AllowAutoRedirect = $true
+                    $req.UserAgent = "traceslice-installer"
+                    $resp = $req.GetResponse()
+                    try {
+                        $finalUri = $resp.ResponseUri.AbsoluteUri
+                        if ($finalUri -match "/releases/tag/([^/?#]+)") {
+                            $latestTag = $Matches[1]
+                        }
+                    } finally {
+                        $resp.Close()
+                    }
+                } catch {
+                    # Fallback to GitHub Releases API
+                }
             }
 
             if ([string]::IsNullOrWhiteSpace($latestTag)) {
@@ -220,12 +241,12 @@ function Install-TraceSlice {
                     $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "traceslice-installer" }
                     $latestTag = $releaseInfo.tag_name
                 } catch {
-                    throw "Failed to resolve the latest release from GitHub. Check your network connection or set `$env:TRACESLICE_VERSION = 'vX.Y.Z'. Details: $($_.Exception.Message)"
+                    throw "Failed to resolve the latest release from dl.traceslice.com or GitHub. Check your network connection or set `$env:TRACESLICE_VERSION = 'vX.Y.Z'. Details: $($_.Exception.Message)"
                 }
             }
 
             if ([string]::IsNullOrWhiteSpace($latestTag)) {
-                throw "Could not determine the latest release tag from GitHub."
+                throw "Could not determine the latest release tag."
             }
             $Version = $latestTag
         }
@@ -244,34 +265,70 @@ function Install-TraceSlice {
         }
 
         $archiveName = "${projectName}_${bareVersion}_windows_${arch}.zip"
-        if ([string]::IsNullOrWhiteSpace($DownloadBaseUrl)) {
-            $baseUrl = "https://github.com/$repo/releases/download"
-        } else {
-            $baseUrl = $DownloadBaseUrl.TrimEnd("/")
-        }
-
-        if (-not ($baseUrl.StartsWith("https://") -or $baseUrl.StartsWith("http://127.0.0.1:") -or $baseUrl.StartsWith("http://localhost:"))) {
-            throw "Refusing non-HTTPS download base URL: '$baseUrl'."
-        }
-
-        $archiveUrl = "$baseUrl/$tag/$archiveName"
-        $checksumsUrl = "$baseUrl/$tag/checksums.txt"
-
         $archivePath = Join-Path -Path $tempRoot -ChildPath $archiveName
         $checksumsPath = Join-Path -Path $tempRoot -ChildPath "checksums.txt"
 
-        Write-Host "Downloading $projectName $tag (windows/$arch)..."
-        try {
-            Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
-        } catch {
-            throw "Failed to download $archiveUrl. Verify that version '$tag' exists and GitHub Releases is reachable. Details: $($_.Exception.Message)"
-        }
+        if (-not [string]::IsNullOrWhiteSpace($DownloadBaseUrl)) {
+            $baseUrl = $DownloadBaseUrl.TrimEnd("/")
+            if (-not ($baseUrl.StartsWith("https://") -or $baseUrl.StartsWith("http://127.0.0.1:") -or $baseUrl.StartsWith("http://localhost:"))) {
+                throw "Refusing non-HTTPS download base URL: '$baseUrl'."
+            }
 
-        Write-Host "Downloading checksums.txt..."
-        try {
-            Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath -UseBasicParsing
-        } catch {
-            throw "Failed to download $checksumsUrl. Existing installation was not modified. Details: $($_.Exception.Message)"
+            $archiveUrl = "$baseUrl/$tag/$archiveName"
+            $checksumsUrl = "$baseUrl/$tag/checksums.txt"
+
+            Write-Host "Downloading $projectName $tag (windows/$arch)..."
+            try {
+                Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
+            } catch {
+                throw "Failed to download $archiveUrl. Verify that version '$tag' exists and is reachable. Details: $($_.Exception.Message)"
+            }
+
+            Write-Host "Downloading checksums.txt..."
+            try {
+                Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath -UseBasicParsing
+            } catch {
+                throw "Failed to download $checksumsUrl. Existing installation was not modified. Details: $($_.Exception.Message)"
+            }
+        } else {
+            $primaryArchiveUrl = "$cdnBaseUrl/$tag/$archiveName"
+            $primaryChecksumsUrl = "$cdnBaseUrl/$tag/checksums.txt"
+            $fallbackArchiveUrl = "$githubBaseUrl/$tag/$archiveName"
+            $fallbackChecksumsUrl = "$githubBaseUrl/$tag/checksums.txt"
+
+            Write-Host "Downloading $projectName $tag (windows/$arch)..."
+            $usedFallback = $false
+            try {
+                Invoke-WebRequest -Uri $primaryArchiveUrl -OutFile $archivePath -UseBasicParsing
+            } catch {
+                Write-Warning "Failed to download from dl.traceslice.com, falling back to GitHub Releases..."
+                $usedFallback = $true
+                try {
+                    Invoke-WebRequest -Uri $fallbackArchiveUrl -OutFile $archivePath -UseBasicParsing
+                } catch {
+                    throw "Failed to download $projectName $tag from dl.traceslice.com or GitHub Releases. Verify that version '$tag' exists and check your network. Details: $($_.Exception.Message)"
+                }
+            }
+
+            Write-Host "Downloading checksums.txt..."
+            if ($usedFallback) {
+                try {
+                    Invoke-WebRequest -Uri $fallbackChecksumsUrl -OutFile $checksumsPath -UseBasicParsing
+                } catch {
+                    throw "Failed to download $fallbackChecksumsUrl. Existing installation was not modified. Details: $($_.Exception.Message)"
+                }
+            } else {
+                try {
+                    Invoke-WebRequest -Uri $primaryChecksumsUrl -OutFile $checksumsPath -UseBasicParsing
+                } catch {
+                    Write-Warning "Failed to download checksums.txt from dl.traceslice.com, falling back to GitHub Releases..."
+                    try {
+                        Invoke-WebRequest -Uri $fallbackChecksumsUrl -OutFile $checksumsPath -UseBasicParsing
+                    } catch {
+                        throw "Failed to download $fallbackChecksumsUrl. Existing installation was not modified. Details: $($_.Exception.Message)"
+                    }
+                }
+            }
         }
 
         Write-Host "Verifying SHA256 checksum..."

@@ -3,17 +3,17 @@
 #
 # Usage:
 #   # Install or upgrade CLI only:
-#   curl -fsSL https://www.traceslice.com/install.sh | sh
+#   curl -fsSL https://dl.traceslice.com/install.sh | sh
 #
 #   # Install and connect an agent (interactive setup):
-#   curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex
+#   curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex
 #
 #   # Install and connect an agent (non-interactive, one-line copy/paste):
-#   curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
+#   curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex --api-key <your-write-api-key>
 #
 #   # Pin version or custom directory:
-#   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
-#   curl -fsSL https://www.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
+#   curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_VERSION=v0.0.1 sh
+#   curl -fsSL https://dl.traceslice.com/install.sh | TRACESLICE_INSTALL_DIR=/custom/bin sh
 #
 # Wrapped in main() so a partial download over curl | sh never runs incomplete logic.
 
@@ -22,6 +22,8 @@ set -eu
 REPO="traceslice/traceslice-agent-tracing"
 BIN_NAME="traceslice-agent-tracing"
 DEFAULT_ENDPOINT="https://cloud.traceslice.com"
+CDN_BASE_URL="https://dl.traceslice.com/agent-tracing"
+GITHUB_DOWNLOAD_BASE_URL="https://github.com/${REPO}/releases/download"
 TMP_DIR=""
 TTY_ECHO_DISABLED=0
 
@@ -114,18 +116,33 @@ download_file_any_scheme() {
 }
 
 resolve_latest_tag() {
-    _latest_url="https://github.com/${REPO}/releases/latest"
     _tag=""
+    _cdn_latest_url="${CDN_BASE_URL}/latest.txt"
+    _latest_file="${TMP_DIR}/latest.txt"
 
-    if has_cmd curl; then
-        _effective="$(curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "${_latest_url}" 2>/dev/null || true)"
-        case "${_effective}" in
-            */releases/tag/*)
-                _tag="${_effective##*/releases/tag/}"
-                _tag="${_tag%%\?*}"
-                _tag="${_tag%%\#*}"
-                ;;
-        esac
+    if [ -n "${TRACESLICE_DOWNLOAD_BASE_URL:-}" ]; then
+        _custom_latest_url="${TRACESLICE_DOWNLOAD_BASE_URL%/}/latest.txt"
+        if download_file_any_scheme "${_custom_latest_url}" "${_latest_file}" 2>/dev/null; then
+            _tag="$(tr -d '\r\n[:space:]' < "${_latest_file}")"
+        fi
+    else
+        if download_file "${_cdn_latest_url}" "${_latest_file}" 2>/dev/null; then
+            _tag="$(tr -d '\r\n[:space:]' < "${_latest_file}")"
+        fi
+    fi
+
+    if [ -z "${_tag}" ]; then
+        _latest_url="https://github.com/${REPO}/releases/latest"
+        if has_cmd curl; then
+            _effective="$(curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "${_latest_url}" 2>/dev/null || true)"
+            case "${_effective}" in
+                */releases/tag/*)
+                    _tag="${_effective##*/releases/tag/}"
+                    _tag="${_tag%%\?*}"
+                    _tag="${_tag%%\#*}"
+                    ;;
+            esac
+        fi
     fi
 
     if [ -z "${_tag}" ]; then
@@ -137,7 +154,7 @@ resolve_latest_tag() {
     fi
 
     if [ -z "${_tag}" ]; then
-        die "Failed to resolve the latest release version from GitHub (${_latest_url}). Check your network connection or set TRACESLICE_VERSION=vX.Y.Z."
+        die "Failed to resolve the latest release version from ${_cdn_latest_url} or GitHub. Check your network connection or set TRACESLICE_VERSION=vX.Y.Z."
     fi
 
     printf '%s' "${_tag}"
@@ -337,7 +354,7 @@ main() {
             connect)
                 shift
                 if [ "$#" -eq 0 ]; then
-                    die "Missing agent name after 'connect'. Example: curl -fsSL https://www.traceslice.com/install.sh | sh -s -- codex"
+                    die "Missing agent name after 'connect'. Example: curl -fsSL https://dl.traceslice.com/install.sh | sh -s -- codex"
                 fi
                 CONNECT_AGENT="$1"
                 shift
@@ -396,22 +413,48 @@ main() {
     fi
 
     ARCHIVE_NAME="${BIN_NAME}_${VERSION}_${OS}_${ARCH}.tar.gz"
-    BASE_URL="${TRACESLICE_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download}"
-    BASE_URL="${BASE_URL%/}"
-    ARCHIVE_URL="${BASE_URL}/${TAG}/${ARCHIVE_NAME}"
-    CHECKSUMS_URL="${BASE_URL}/${TAG}/checksums.txt"
-
     ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
     CHECKSUMS_PATH="${TMP_DIR}/checksums.txt"
 
-    log "Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
-    if ! download_file_any_scheme "${ARCHIVE_URL}" "${ARCHIVE_PATH}"; then
-        die "Failed to download ${ARCHIVE_URL}. Please verify that version '${TAG}' exists and your network can reach GitHub Releases."
-    fi
+    if [ -n "${TRACESLICE_DOWNLOAD_BASE_URL:-}" ]; then
+        BASE_URL="${TRACESLICE_DOWNLOAD_BASE_URL%/}"
+        ARCHIVE_URL="${BASE_URL}/${TAG}/${ARCHIVE_NAME}"
+        CHECKSUMS_URL="${BASE_URL}/${TAG}/checksums.txt"
 
-    log "Downloading checksums.txt..."
-    if ! download_file_any_scheme "${CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
-        die "Failed to download ${CHECKSUMS_URL}. Aborting without modifying existing installation."
+        log "Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
+        if ! download_file_any_scheme "${ARCHIVE_URL}" "${ARCHIVE_PATH}"; then
+            die "Failed to download ${ARCHIVE_URL}. Please verify that version '${TAG}' exists and is reachable."
+        fi
+
+        log "Downloading checksums.txt..."
+        if ! download_file_any_scheme "${CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
+            die "Failed to download ${CHECKSUMS_URL}. Aborting without modifying existing installation."
+        fi
+    else
+        PRIMARY_ARCHIVE_URL="${CDN_BASE_URL}/${TAG}/${ARCHIVE_NAME}"
+        PRIMARY_CHECKSUMS_URL="${CDN_BASE_URL}/${TAG}/checksums.txt"
+        FALLBACK_ARCHIVE_URL="${GITHUB_DOWNLOAD_BASE_URL}/${TAG}/${ARCHIVE_NAME}"
+        FALLBACK_CHECKSUMS_URL="${GITHUB_DOWNLOAD_BASE_URL}/${TAG}/checksums.txt"
+
+        log "Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
+        if download_file "${PRIMARY_ARCHIVE_URL}" "${ARCHIVE_PATH}" 2>/dev/null; then
+            log "Downloading checksums.txt..."
+            if ! download_file "${PRIMARY_CHECKSUMS_URL}" "${CHECKSUMS_PATH}" 2>/dev/null; then
+                warn "Failed to download checksums.txt from dl.traceslice.com, falling back to GitHub Releases..."
+                if ! download_file "${FALLBACK_CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
+                    die "Failed to download ${FALLBACK_CHECKSUMS_URL}. Aborting without modifying existing installation."
+                fi
+            fi
+        else
+            warn "Failed to download from dl.traceslice.com, falling back to GitHub Releases..."
+            if ! download_file "${FALLBACK_ARCHIVE_URL}" "${ARCHIVE_PATH}"; then
+                die "Failed to download ${BIN_NAME} ${TAG} from dl.traceslice.com or GitHub Releases. Please verify that version '${TAG}' exists and check your network."
+            fi
+            log "Downloading checksums.txt..."
+            if ! download_file "${FALLBACK_CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
+                die "Failed to download ${FALLBACK_CHECKSUMS_URL}. Aborting without modifying existing installation."
+            fi
+        fi
     fi
 
     log "Verifying SHA256 checksum..."
