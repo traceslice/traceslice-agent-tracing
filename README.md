@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing** (`traceslice-agent-tracing`) is a lightweight, single-binary Go collector that captures local execution traces from AI coding and workspace agents and exports standard **OpenTelemetry (OTLP) GenAI** traces to [TraceSlice](https://github.com/traceslice) (or any OTLP-compatible backend).
 
-> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness Desktop (`dsh-desktop`)**, **Grok Build** (formerly Cursor), **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, **Trae CN (`trae-cn`)**, and **ZCode**.
+> **Status**: Active development — supports **Codex**, **Claude Code**, **DeepSeek Harness Desktop (`dsh-desktop`)**, **Grok Build** (formerly Cursor), **Hermes CLI (`hermes-cli`)**, **Antigravity**, **Kimi Desktop (`kimi-desktop`)**, **Pi (`pi`)**, **OpenCode (`opencode`)**, **WorkBuddy**, **Qoder CN**, **Trae CN (`trae-cn`)**, and **ZCode**.
 
 ## Why?
 
@@ -57,7 +57,7 @@ $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>
 
 > If older Windows PowerShell 5.1 reports a TLS/connection error (`The underlying connection was closed`), prepend `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;` before `irm`.
 
-> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh-desktop`, `antigravity`, `grok-build`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `trae-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
+> Replace `codex` with any supported agent name (e.g. `claude-code`, `dsh-desktop`, `antigravity`, `grok-build`, `hermes-cli`, `kimi-desktop`, `pi`, `opencode`, `workbuddy`, `qoder-cn`, `trae-cn`, `zcode`). The endpoint defaults to `https://cloud.traceslice.com`; pass `--endpoint <url>` (or `$env:TRACESLICE_OTLP_ENDPOINT`) for self-hosted deployments.
 
 ### Install or Upgrade CLI Only
 
@@ -160,6 +160,7 @@ Re-run the one-line installer to upgrade to the latest release. As long as the i
 | Supported | **DeepSeek Harness Desktop** (`dsh-desktop`) | Embedded zero-dependency Cordis OTel plugin (`~/.dsh/profiles/desktop/traceslice-dsh-plugin` via `cordis.patch.yml`, `native-otel`) |
 | Supported | **Antigravity** (`antigravity`) | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl` (`hook-transcript`) |
 | Supported | **Grok Build** (`grok-build`, formerly Cursor) | Multi-hook event buffer (`beforeSubmitPrompt` / `after*` / `stop` via `~/.cursor/hooks.json`) + transcript merge (`hook-transcript`) |
+| Supported | **Hermes CLI** (`hermes-cli`) | Managed Python plugin (`~/.hermes/plugins/traceslice-tracing/`, enabled in `~/.hermes/config.yaml`) capturing lifecycle hooks (`pre_api_request` / `post_api_request` / `post_tool_call` / `post_llm_call`) (`hook-transcript`) |
 | Supported | **Kimi Desktop** (`kimi-desktop`) | `Stop` Hook in Kimi Desktop's embedded `kimi-code/home/config.toml` + `wire.jsonl` v1.5 stream (`hook-transcript`) |
 | Supported | **Pi** (`pi`) | Managed TS extension (`~/.pi/agent/extensions/traceslice-tracing.ts`) + tree-structured `session.jsonl` (`hook-transcript`) |
 | Supported | **OpenCode** (`opencode`) | Managed TS plugin (`~/.config/opencode/plugins/traceslice-tracing.ts`) on `session.idle` + session snapshot (`hook-transcript`) |

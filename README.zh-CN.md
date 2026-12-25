@@ -4,7 +4,7 @@
 
 **TraceSlice Agent Tracing**（`traceslice-agent-tracing`）是一个轻量的 Go 单二进制本地轨迹采集器，用于采集各类 AI 编程与办公 Agent 的本地执行轨迹，并以标准 **OpenTelemetry（OTLP）GenAI** 语义规范上报至 [TraceSlice](https://github.com/traceslice)（或任意兼容 OTLP 的后端）。
 
-> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness Desktop（`dsh-desktop`）**、**Grok Build**（原 Cursor）、**Antigravity**、**Kimi Desktop（`kimi-desktop`）**、**Pi（`pi`）**、**OpenCode（`opencode`）**、**WorkBuddy**、**Qoder CN**、**Trae CN（`trae-cn`）** 与 **ZCode**。
+> **当前状态**：积极开发中 —— 已支持 **Codex**、**Claude Code**、**DeepSeek Harness Desktop（`dsh-desktop`）**、**Grok Build**（原 Cursor）、**Hermes CLI（`hermes-cli`）**、**Antigravity**、**Kimi Desktop（`kimi-desktop`）**、**Pi（`pi`）**、**OpenCode（`opencode`）**、**WorkBuddy**、**Qoder CN**、**Trae CN（`trae-cn`）** 与 **ZCode**。
 
 ## 为什么做这个工具？
 
@@ -57,7 +57,7 @@ $env:TRACESLICE_AGENT = "codex"; $env:TRACESLICE_API_KEY = "<your-write-api-key>
 
 > 若老版本 Windows PowerShell 5.1 报错 `基础连接已经关闭: 发送时发生错误`，请在 `irm` 前加上 `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;`。
 
-> 将 `codex` 替换为任意已支持的 Agent 名称（如 `claude-code`、`dsh-desktop`、`antigravity`、`grok-build`、`kimi-desktop`、`pi`、`opencode`、`workbuddy`、`qoder-cn`、`trae-cn`、`zcode`）。Endpoint 默认指向 `https://cloud.traceslice.com`，私有化部署可通过 `--endpoint <url>`（或 `$env:TRACESLICE_OTLP_ENDPOINT`）指定。
+> 将 `codex` 替换为任意已支持的 Agent 名称（如 `claude-code`、`dsh-desktop`、`antigravity`、`grok-build`、`hermes-cli`、`kimi-desktop`、`pi`、`opencode`、`workbuddy`、`qoder-cn`、`trae-cn`、`zcode`）。Endpoint 默认指向 `https://cloud.traceslice.com`，私有化部署可通过 `--endpoint <url>`（或 `$env:TRACESLICE_OTLP_ENDPOINT`）指定。
 
 ### 仅安装或升级 CLI
 
@@ -160,6 +160,7 @@ irm https://dl.traceslice.com/install.ps1 | iex
 | 已支持 | **DeepSeek Harness Desktop**（`dsh-desktop`） | 内置零依赖 Cordis OTel 插件（释放至 `~/.dsh/profiles/desktop/traceslice-dsh-plugin`，通过 `cordis.patch.yml` 相对路径挂载，`native-otel`） |
 | 已支持 | **Antigravity**（`antigravity`） | `PostInvocation`/`Stop` Hook + `transcript_full.jsonl`（`hook-transcript`） |
 | 已支持 | **Grok Build**（`grok-build`，原 Cursor） | 多 Hook 事件缓冲（通过 `~/.cursor/hooks.json` 注册 `beforeSubmitPrompt`/`after*`/`stop`）+ 轨迹合并（`hook-transcript`） |
+| 已支持 | **Hermes CLI**（`hermes-cli`） | 托管 Python 插件（`~/.hermes/plugins/traceslice-tracing/`，自动写入 `~/.hermes/config.yaml` 的 `plugins.enabled`），通过生命周期 Hook 采集系统提示词、可用工具定义、LLM 与工具调用（`hook-transcript`） |
 | 已支持 | **Kimi Desktop**（`kimi-desktop`） | Kimi 桌面端内嵌 `kimi-code/home/config.toml` `Stop` Hook + `wire.jsonl` v1.5 事件流（`hook-transcript`） |
 | 已支持 | **Pi**（`pi`） | 托管 TS 扩展（`~/.pi/agent/extensions/traceslice-tracing.ts`）+ 树状 `session.jsonl`（`hook-transcript`） |
 | 已支持 | **OpenCode**（`opencode`） | 托管 TS 插件（`~/.config/opencode/plugins/traceslice-tracing.ts`）监听 `session.idle` + 会话快照（`hook-transcript`） |

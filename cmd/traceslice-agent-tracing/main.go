@@ -17,6 +17,7 @@ import (
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/codex"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/dshdesktop"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/grokbuild"
+	"github.com/traceslice/traceslice-agent-tracing/internal/agent/hermes"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/kimidesktop"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/opencode"
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent/pi"
@@ -38,6 +39,7 @@ func main() {
 		codex.New(),
 		dshdesktop.New(),
 		grokbuild.New(),
+		hermes.New(),
 		kimidesktop.New(),
 		opencode.New(),
 		pi.New(),
