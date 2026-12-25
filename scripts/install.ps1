@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Installs TraceSlice Agent Tracing (traceslice-agent-tracing) on Windows.
@@ -105,21 +105,23 @@ function Invoke-TraceSliceConnect {
 
     if ([string]::IsNullOrWhiteSpace($finalKey)) {
         if (-not [string]::IsNullOrWhiteSpace($existingKey)) {
-            Write-Host ""
-            Write-Host "Reusing existing TraceSlice credentials from local config."
+            Write-Host "  Reusing existing TraceSlice credentials from local config."
         } else {
             $interactive = $true
-            Write-Host ""
-            Write-Host "Configuring TraceSlice for agent '$AgentName'..."
-            $finalKey = (Read-SecretPrompt -Prompt "TraceSlice API Key").Trim()
+            Write-Host "  Configuring TraceSlice for agent '$AgentName'..."
+            $finalKey = (Read-SecretPrompt -Prompt "  TraceSlice API Key").Trim()
             if ([string]::IsNullOrWhiteSpace($finalKey)) {
-                throw "API Key is required. Set `$env:TRACESLICE_API_KEY or run '$BinaryPath connect $AgentName --api-key <key>'."
+                Write-Host ""
+                Write-Host "✗ Setup incomplete: traceslice-agent-tracing was installed to $BinaryPath, but API Key is required." -ForegroundColor Red
+                Write-Host "  Retry connecting:"
+                Write-Host "    `"$BinaryPath`" connect $AgentName --api-key <your-write-api-key>"
+                throw "API Key is required."
             }
         }
     }
 
     if ([string]::IsNullOrWhiteSpace($finalEp) -and $interactive) {
-        $inputEp = Read-Host -Prompt "TraceSlice Endpoint [$promptDefaultEp]"
+        $inputEp = Read-Host -Prompt "  TraceSlice Endpoint [$promptDefaultEp]"
         if (-not [string]::IsNullOrWhiteSpace($inputEp)) {
             $finalEp = $inputEp.Trim()
         }
@@ -133,10 +135,14 @@ function Invoke-TraceSliceConnect {
         $connectArgs += @("--endpoint", $finalEp)
     }
 
-    Write-Host ""
-    Write-Host "Connecting $AgentName..."
     & $BinaryPath @connectArgs
     if ($LASTEXITCODE -ne 0) {
+        Write-Host ""
+        Write-Host "✗ Setup incomplete: traceslice-agent-tracing was installed to $BinaryPath, but connecting '$AgentName' failed (exit code $LASTEXITCODE)." -ForegroundColor Red
+        Write-Host "  Retry connecting:"
+        Write-Host "    `"$BinaryPath`" connect $AgentName --api-key <your-write-api-key>"
+        Write-Host "  Or run diagnostics:"
+        Write-Host "    `"$BinaryPath`" doctor"
         throw "Failed to connect '$AgentName' (exit code $LASTEXITCODE)."
     }
 }
@@ -196,10 +202,16 @@ function Install-TraceSlice {
     $tempRoot = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("traceslice-install-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 
+    $totalSteps = if (-not [string]::IsNullOrWhiteSpace($Agent)) { 2 } else { 1 }
+    $connectPhase = $false
+
     try {
+        Write-Host ""
+        Write-Host "[1/$totalSteps] Installing $projectName (windows/$arch)..." -ForegroundColor Cyan
+
         # Resolve target version
         if ([string]::IsNullOrWhiteSpace($Version)) {
-            Write-Host "Fetching latest $projectName release..."
+            Write-Host "  Fetching latest release..."
             $latestTag = $null
 
             $latestTxtUrl = if (-not [string]::IsNullOrWhiteSpace($DownloadBaseUrl)) {
@@ -277,14 +289,14 @@ function Install-TraceSlice {
             $archiveUrl = "$baseUrl/$tag/$archiveName"
             $checksumsUrl = "$baseUrl/$tag/checksums.txt"
 
-            Write-Host "Downloading $projectName $tag (windows/$arch)..."
+            Write-Host "  Downloading $projectName $tag (windows/$arch)..."
             try {
                 Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
             } catch {
                 throw "Failed to download $archiveUrl. Verify that version '$tag' exists and is reachable. Details: $($_.Exception.Message)"
             }
 
-            Write-Host "Downloading checksums.txt..."
+            Write-Host "  Downloading checksums.txt..."
             try {
                 Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath -UseBasicParsing
             } catch {
@@ -296,7 +308,7 @@ function Install-TraceSlice {
             $fallbackArchiveUrl = "$githubBaseUrl/$tag/$archiveName"
             $fallbackChecksumsUrl = "$githubBaseUrl/$tag/checksums.txt"
 
-            Write-Host "Downloading $projectName $tag (windows/$arch)..."
+            Write-Host "  Downloading $projectName $tag (windows/$arch)..."
             $usedFallback = $false
             try {
                 Invoke-WebRequest -Uri $primaryArchiveUrl -OutFile $archivePath -UseBasicParsing
@@ -310,7 +322,7 @@ function Install-TraceSlice {
                 }
             }
 
-            Write-Host "Downloading checksums.txt..."
+            Write-Host "  Downloading checksums.txt..."
             if ($usedFallback) {
                 try {
                     Invoke-WebRequest -Uri $fallbackChecksumsUrl -OutFile $checksumsPath -UseBasicParsing
@@ -331,7 +343,7 @@ function Install-TraceSlice {
             }
         }
 
-        Write-Host "Verifying SHA256 checksum..."
+        Write-Host "  Verifying SHA256 checksum..."
         $expectedHash = $null
         foreach ($line in (Get-Content -LiteralPath $checksumsPath -Encoding UTF8)) {
             $trimmedLine = $line.Trim()
@@ -454,14 +466,24 @@ function Install-TraceSlice {
             $env:Path = "$InstallDir;$env:Path"
         }
 
-        Write-Host ""
-        Write-Host "Successfully installed $projectName to $targetBin"
-        Write-Host ""
-        & $targetBin --version
+        $installedVersion = ((& $targetBin --version 2>$null) | Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($installedVersion)) {
+            $installedVersion = "$projectName $tag"
+        }
+        Write-Host "  ✓ Installed $installedVersion to $targetBin" -ForegroundColor Green
 
         if (-not [string]::IsNullOrWhiteSpace($Agent)) {
-            Invoke-TraceSliceConnect -BinaryPath $targetBin -AgentName $Agent.Trim() -ApiKeyValue $ApiKey -EndpointValue $Endpoint
+            $connectPhase = $true
+            $trimmedAgent = $Agent.Trim()
+            Write-Host ""
+            Write-Host "[2/$totalSteps] Connecting $trimmedAgent..." -ForegroundColor Cyan
+            Invoke-TraceSliceConnect -BinaryPath $targetBin -AgentName $trimmedAgent -ApiKeyValue $ApiKey -EndpointValue $Endpoint
+            Write-Host ""
+            Write-Host "✓ Setup complete! '$trimmedAgent' is now connected to TraceSlice." -ForegroundColor Green
+            Write-Host "  Start a new $trimmedAgent session to begin capturing traces."
         } else {
+            Write-Host ""
+            Write-Host "✓ Installation complete! $projectName is ready." -ForegroundColor Green
             Write-Host ""
             Write-Host "Next steps - connect your AI agent and verify setup:"
             Write-Host "  $projectName connect codex ``"
@@ -469,6 +491,12 @@ function Install-TraceSlice {
             Write-Host ""
             Write-Host "  $projectName doctor"
         }
+    } catch {
+        if (-not $connectPhase) {
+            Write-Host ""
+            Write-Host "✗ Installation failed: $($_.Exception.Message)" -ForegroundColor Red
+        }
+        throw
     } finally {
         if (Test-Path -LiteralPath $tempRoot) {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

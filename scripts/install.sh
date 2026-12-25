@@ -26,17 +26,49 @@ CDN_BASE_URL="https://dl.traceslice.com/agent-tracing"
 GITHUB_DOWNLOAD_BASE_URL="https://github.com/${REPO}/releases/download"
 TMP_DIR=""
 TTY_ECHO_DISABLED=0
+C_RESET=""
+C_BOLD=""
+C_GREEN=""
+C_YELLOW=""
+C_RED=""
+
+init_colors() {
+    if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+        _esc="$(printf '\033')"
+        C_RESET="${_esc}[0m"
+        C_BOLD="${_esc}[1m"
+        C_GREEN="${_esc}[32m"
+        C_YELLOW="${_esc}[33m"
+        C_RED="${_esc}[31m"
+    fi
+}
 
 log() {
     printf '%s\n' "$*"
 }
 
+log_step() {
+    printf '\n%s%s%s\n' "${C_BOLD}" "$*" "${C_RESET}"
+}
+
+log_ok() {
+    printf '  %s✓%s %s\n' "${C_GREEN}" "${C_RESET}" "$*"
+}
+
+log_success() {
+    printf '%s%s✓ %s%s\n' "${C_BOLD}" "${C_GREEN}" "$*" "${C_RESET}"
+}
+
+log_fail() {
+    printf '%s%s✗ %s%s\n' "${C_BOLD}" "${C_RED}" "$*" "${C_RESET}" >&2
+}
+
 warn() {
-    printf 'Warning: %s\n' "$*" >&2
+    printf '%sWarning:%s %s\n' "${C_YELLOW}" "${C_RESET}" "$*" >&2
 }
 
 die() {
-    printf 'Error: %s\n' "$*" >&2
+    printf '\n%s%s✗ Installation failed:%s %s\n' "${C_BOLD}" "${C_RED}" "${C_RESET}" "$*" >&2
     exit 1
 }
 
@@ -309,25 +341,31 @@ run_connect_flow() {
 
     if [ "${_has_api_key_flag}" -eq 0 ] && [ -z "${_env_key}" ]; then
         if [ -n "${_existing_key}" ]; then
-            log ""
-            log "Reusing existing TraceSlice credentials from ${TRACESLICE_CONFIG_DIR:-${HOME}/.traceslice}/config.json."
+            log "  Reusing existing TraceSlice credentials from ${TRACESLICE_CONFIG_DIR:-${HOME}/.traceslice}/config.json."
         elif (: </dev/tty >/dev/tty) 2>/dev/null; then
             _interactive=1
-            log ""
-            log "Configuring TraceSlice for agent '${_agent}'..."
-            _final_key="$(prompt_tty_secret "TraceSlice API Key: ")"
+            log "  Configuring TraceSlice for agent '${_agent}'..."
+            _final_key="$(prompt_tty_secret "  TraceSlice API Key: ")"
             if [ -z "${_final_key}" ]; then
-                die "API Key is required. Re-run with --api-key <key> or run '${_bin} connect ${_agent} --api-key <key>'."
+                printf '\n' >&2
+                log_fail "Setup incomplete: ${BIN_NAME} was installed to ${_bin}, but API Key is required."
+                printf '  Retry connecting:\n' >&2
+                printf '    "%s" connect %s --api-key <your-write-api-key>\n' "${_bin}" "${_agent}" >&2
+                return 1
             fi
         else
-            die "API Key is required in non-interactive mode. Pass --api-key <key> or set TRACESLICE_API_KEY."
+            printf '\n' >&2
+            log_fail "Setup incomplete: ${BIN_NAME} was installed to ${_bin}, but API Key is required in non-interactive mode."
+            printf '  Re-run with --api-key <key>, set TRACESLICE_API_KEY, or run:\n' >&2
+            printf '    "%s" connect %s --api-key <your-write-api-key>\n' "${_bin}" "${_agent}" >&2
+            return 1
         fi
     elif [ "${_has_api_key_flag}" -eq 0 ] && [ -n "${_env_key}" ]; then
         _final_key="${_env_key}"
     fi
 
     if [ "${_has_endpoint_flag}" -eq 0 ] && [ -z "${_env_ep}" ] && [ "${_interactive}" -eq 1 ]; then
-        _input_ep="$(prompt_tty_line "TraceSlice Endpoint [${_default_ep}]: ")"
+        _input_ep="$(prompt_tty_line "  TraceSlice Endpoint [${_default_ep}]: ")"
         if [ -n "${_input_ep}" ]; then
             _final_ep="${_input_ep}"
         fi
@@ -342,12 +380,23 @@ run_connect_flow() {
         set -- "$@" --endpoint "${_final_ep}"
     fi
 
-    log ""
-    log "Connecting ${_agent}..."
-    "${_bin}" connect "${_agent}" "$@"
+    if "${_bin}" connect "${_agent}" "$@"; then
+        return 0
+    else
+        _rc=$?
+        printf '\n' >&2
+        log_fail "Setup incomplete: ${BIN_NAME} was installed to ${_bin}, but connecting '${_agent}' failed (exit code ${_rc})."
+        printf '  Retry connecting:\n' >&2
+        printf '    "%s" connect %s --api-key <your-write-api-key>\n' "${_bin}" "${_agent}" >&2
+        printf '  Or run diagnostics:\n' >&2
+        printf '    "%s" doctor\n' "${_bin}" >&2
+        return "${_rc}"
+    fi
 }
 
 main() {
+    init_colors
+
     CONNECT_AGENT=""
     if [ "$#" -gt 0 ]; then
         case "$1" in
@@ -390,10 +439,18 @@ main() {
     TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t traceslice-install)"
     trap cleanup EXIT INT TERM
 
+    if [ -n "${CONNECT_AGENT}" ]; then
+        TOTAL_STEPS=2
+    else
+        TOTAL_STEPS=1
+    fi
+
+    log_step "[1/${TOTAL_STEPS}] Installing ${BIN_NAME} (${OS}/${ARCH})..."
+
     if [ -n "${TRACESLICE_VERSION:-}" ]; then
         RAW_VERSION="${TRACESLICE_VERSION}"
     else
-        log "Fetching latest ${BIN_NAME} release..."
+        log "  Fetching latest release..."
         RAW_VERSION="$(resolve_latest_tag)"
     fi
 
@@ -421,12 +478,12 @@ main() {
         ARCHIVE_URL="${BASE_URL}/${TAG}/${ARCHIVE_NAME}"
         CHECKSUMS_URL="${BASE_URL}/${TAG}/checksums.txt"
 
-        log "Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
+        log "  Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
         if ! download_file_any_scheme "${ARCHIVE_URL}" "${ARCHIVE_PATH}"; then
             die "Failed to download ${ARCHIVE_URL}. Please verify that version '${TAG}' exists and is reachable."
         fi
 
-        log "Downloading checksums.txt..."
+        log "  Downloading checksums.txt..."
         if ! download_file_any_scheme "${CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
             die "Failed to download ${CHECKSUMS_URL}. Aborting without modifying existing installation."
         fi
@@ -436,9 +493,9 @@ main() {
         FALLBACK_ARCHIVE_URL="${GITHUB_DOWNLOAD_BASE_URL}/${TAG}/${ARCHIVE_NAME}"
         FALLBACK_CHECKSUMS_URL="${GITHUB_DOWNLOAD_BASE_URL}/${TAG}/checksums.txt"
 
-        log "Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
+        log "  Downloading ${BIN_NAME} ${TAG} (${OS}/${ARCH})..."
         if download_file "${PRIMARY_ARCHIVE_URL}" "${ARCHIVE_PATH}" 2>/dev/null; then
-            log "Downloading checksums.txt..."
+            log "  Downloading checksums.txt..."
             if ! download_file "${PRIMARY_CHECKSUMS_URL}" "${CHECKSUMS_PATH}" 2>/dev/null; then
                 warn "Failed to download checksums.txt from dl.traceslice.com, falling back to GitHub Releases..."
                 if ! download_file "${FALLBACK_CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
@@ -450,14 +507,14 @@ main() {
             if ! download_file "${FALLBACK_ARCHIVE_URL}" "${ARCHIVE_PATH}"; then
                 die "Failed to download ${BIN_NAME} ${TAG} from dl.traceslice.com or GitHub Releases. Please verify that version '${TAG}' exists and check your network."
             fi
-            log "Downloading checksums.txt..."
+            log "  Downloading checksums.txt..."
             if ! download_file "${FALLBACK_CHECKSUMS_URL}" "${CHECKSUMS_PATH}"; then
                 die "Failed to download ${FALLBACK_CHECKSUMS_URL}. Aborting without modifying existing installation."
             fi
         fi
     fi
 
-    log "Verifying SHA256 checksum..."
+    log "  Verifying SHA256 checksum..."
     verify_checksum "${ARCHIVE_PATH}" "${ARCHIVE_NAME}" "${CHECKSUMS_PATH}"
 
     EXTRACT_DIR="${TMP_DIR}/extract"
@@ -492,18 +549,36 @@ main() {
         die "Failed to replace '${TARGET_BIN}'."
     fi
 
-    log ""
-    log "Successfully installed ${BIN_NAME} to ${TARGET_BIN}"
-    log ""
-    "${TARGET_BIN}" --version || true
+    INSTALLED_VERSION="$("${TARGET_BIN}" --version 2>/dev/null | head -n 1 || true)"
+    log_ok "Installed ${INSTALLED_VERSION:-${BIN_NAME} ${TAG}} to ${TARGET_BIN}"
 
+    NEED_PATH_HINT=0
     if ! path_contains_dir "${INSTALL_DIR}"; then
-        print_path_hint "${INSTALL_DIR}"
+        NEED_PATH_HINT=1
     fi
 
     if [ -n "${CONNECT_AGENT}" ]; then
-        run_connect_flow "${TARGET_BIN}" "${CONNECT_AGENT}" "$@"
+        log_step "[2/${TOTAL_STEPS}] Connecting ${CONNECT_AGENT}..."
+        if run_connect_flow "${TARGET_BIN}" "${CONNECT_AGENT}" "$@"; then
+            log ""
+            log_success "Setup complete! '${CONNECT_AGENT}' is now connected to TraceSlice."
+            log "  Start a new ${CONNECT_AGENT} session to begin capturing traces."
+            if [ "${NEED_PATH_HINT}" -eq 1 ]; then
+                print_path_hint "${INSTALL_DIR}"
+            fi
+        else
+            _connect_rc=$?
+            if [ "${NEED_PATH_HINT}" -eq 1 ]; then
+                print_path_hint "${INSTALL_DIR}"
+            fi
+            exit "${_connect_rc}"
+        fi
     else
+        log ""
+        log_success "Installation complete! ${BIN_NAME} is ready."
+        if [ "${NEED_PATH_HINT}" -eq 1 ]; then
+            print_path_hint "${INSTALL_DIR}"
+        fi
         log ""
         log "Next steps — connect your AI agent and verify setup:"
         log "  ${BIN_NAME} connect codex \\"

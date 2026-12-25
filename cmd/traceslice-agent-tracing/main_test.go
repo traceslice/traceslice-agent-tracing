@@ -1,7 +1,10 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/traceslice/traceslice-agent-tracing/internal/agent"
@@ -78,4 +81,57 @@ func TestRunConnectEndpointPrecedence(t *testing.T) {
 	if ad.lastInstall.Endpoint != "https://custom.example.com/v1/traces" {
 		t.Fatalf("expected explicit endpoint override, got %q", ad.lastInstall.Endpoint)
 	}
+}
+
+func TestRunConnectVerificationResult(t *testing.T) {
+	t.Run("succeeds when OTLP ping returns 200", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		tmp := t.TempDir()
+		t.Setenv(config.EnvConfigDir, filepath.Join(tmp, "cfg"))
+		t.Setenv(config.EnvEndpoint, "")
+		t.Setenv(config.EnvAPIKey, "")
+
+		ad := &stubAdapter{name: "stub"}
+		reg := agent.NewRegistry(ad)
+
+		if err := runConnect(reg, []string{"stub", "--endpoint", srv.URL, "--api-key", "ts_write_ok"}); err != nil {
+			t.Fatalf("runConnect expected success, got: %v", err)
+		}
+	})
+
+	t.Run("returns error when OTLP ping fails but still saves config", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		tmp := t.TempDir()
+		t.Setenv(config.EnvConfigDir, filepath.Join(tmp, "cfg"))
+		t.Setenv(config.EnvEndpoint, "")
+		t.Setenv(config.EnvAPIKey, "")
+
+		ad := &stubAdapter{name: "stub"}
+		reg := agent.NewRegistry(ad)
+
+		err := runConnect(reg, []string{"stub", "--endpoint", srv.URL, "--api-key", "ts_write_bad"})
+		if err == nil {
+			t.Fatal("expected error when OTLP ping returns 401, got nil")
+		}
+		if !strings.Contains(err.Error(), "OTLP verification failed") {
+			t.Fatalf("unexpected error message: %v", err)
+		}
+
+		// Config should still be persisted so user can fix/doctor later.
+		cfg, loadErr := config.Load("")
+		if loadErr != nil {
+			t.Fatalf("config.Load: %v", loadErr)
+		}
+		if cfg.APIKey != "ts_write_bad" {
+			t.Fatalf("expected config to be saved, got api_key=%q", cfg.APIKey)
+		}
+	})
 }

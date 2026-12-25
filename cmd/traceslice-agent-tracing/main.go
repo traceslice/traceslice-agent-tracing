@@ -200,7 +200,7 @@ func runConnect(reg *agent.Registry, args []string) error {
 		return fmt.Errorf("save config: %w", err)
 	}
 
-	fmt.Printf("Connected %s -> %s\n", ad.Name(), ep)
+	fmt.Printf("Configured %s -> %s\n", ad.Name(), ep)
 	for _, note := range res.Notes {
 		fmt.Printf("  • %s\n", note)
 	}
@@ -213,12 +213,15 @@ func runConnect(reg *agent.Registry, args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout())
 		defer cancel()
 		if err := exp.Ping(ctx); err != nil {
-			fmt.Printf("  ! Connectivity check failed: %v\n", err)
-			fmt.Printf("    (Config and hook are saved; run `traceslice-agent-tracing doctor` once the endpoint is reachable.)\n")
-		} else {
-			fmt.Printf("  ✓ Verified OTLP endpoint & API key\n")
+			fmt.Printf("  ✗ OTLP verification failed: %v\n", err)
+			fmt.Printf("    (Config and hook are saved; fix your API key/network and run `traceslice-agent-tracing doctor`, or pass `--skip-verify`.)\n")
+			return fmt.Errorf("OTLP verification failed")
 		}
+		fmt.Printf("  ✓ Verified OTLP endpoint & API key\n")
+	} else {
+		fmt.Printf("  • Skipped OTLP connectivity verification (--skip-verify)\n")
 	}
+	fmt.Printf("✓ Connected %s successfully.\n", ad.Name())
 	return nil
 }
 
