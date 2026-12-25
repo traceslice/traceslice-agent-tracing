@@ -46,11 +46,18 @@ func TestFormatShellCommandForOS(t *testing.T) {
 			want:   `"C:\Users\John Smith\AppData\Local\TraceSlice\bin\traceslice-agent-tracing.exe" hook codex`,
 		},
 		{
-			name:   "windows path with Chinese characters and no spaces stays unquoted",
+			name:   "windows path with Chinese characters and no spaces is quoted for bash",
 			goos:   "windows",
 			binary: `C:\Users\张三\AppData\Local\TraceSlice\bin\traceslice-agent-tracing.exe`,
 			args:   []string{"hook", "claude-code"},
-			want:   `C:\Users\张三\AppData\Local\TraceSlice\bin\traceslice-agent-tracing.exe hook claude-code`,
+			want:   `"C:\Users\张三\AppData\Local\TraceSlice\bin\traceslice-agent-tracing.exe" hook claude-code`,
+		},
+		{
+			name:   "windows path without spaces is quoted for bash",
+			goos:   "windows",
+			binary: `C:\Users\alice\AppData\Local\TraceSlice\bin\traceslice-agent-tracing.exe`,
+			args:   []string{"hook", "workbuddy"},
+			want:   `"C:\Users\alice\AppData\Local\TraceSlice\bin\traceslice-agent-tracing.exe" hook workbuddy`,
 		},
 		{
 			name:   "windows path detected even when goos is darwin",

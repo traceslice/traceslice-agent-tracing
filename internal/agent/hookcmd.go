@@ -22,10 +22,12 @@ func FormatShellCommandForOS(goos, binaryPath string, args ...string) string {
 	return strings.Join(parts, " ")
 }
 
-// QuoteShellArgForOS quotes a single shell argument only when it contains whitespace
-// or shell metacharacters. On Windows (or for Windows drive/UNC paths), double quotes
-// are used for compatibility with cmd.exe and Windows shell wrappers; on POSIX systems,
-// single quotes are used to prevent any shell expansion.
+// QuoteShellArgForOS quotes a single shell argument using double quotes on
+// Windows (or for Windows drive/UNC paths) for compatibility with cmd.exe and
+// bash-based hook executors such as PortableGit, and single quotes on POSIX
+// systems to prevent shell expansion. Windows paths are always quoted even
+// without spaces because unquoted backslashes are consumed as escape characters
+// by bash, turning "C:\Users\..." into "C:Users...".
 func QuoteShellArgForOS(goos, arg string) string {
 	if arg == "" {
 		if goos == "windows" {
@@ -33,7 +35,10 @@ func QuoteShellArgForOS(goos, arg string) string {
 		}
 		return "''"
 	}
-	if goos == "windows" || looksLikeWindowsPath(arg) {
+	if looksLikeWindowsPath(arg) {
+		return `"` + strings.ReplaceAll(arg, `"`, `\"`) + `"`
+	}
+	if goos == "windows" {
 		if !strings.ContainsAny(arg, " \t\n\r\"'&|<>^()%!") {
 			return arg
 		}
