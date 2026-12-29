@@ -1,0 +1,137 @@
+name: Sync Release to CDN
+
+# Copies the assets of an existing GitHub Release to Aliyun OSS / CDN.
+# Called by release.yml, and can be run manually to retry without rebuilding.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to sync (vX.Y.Z)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to sync (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-release-cdn
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Release Assets to Aliyun OSS and CDN
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      OSS_BUCKET: traceslice-releases
+      OSS_REGION: cn-hangzhou
+      CDN_DOMAIN: dl.traceslice.com
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Download and verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag, expected vX.Y.Z"
+            exit 1
+          fi
+
+          gh release download "${RELEASE_TAG}" --dir dist
+          cd dist
+          for suffix in darwin_arm64.tar.gz darwin_amd64.tar.gz linux_arm64.tar.gz linux_amd64.tar.gz windows_amd64.zip; do
+            test -f "traceslice-agent-tracing_${RELEASE_TAG#v}_${suffix}"
+          done
+          sha256sum --check --strict checksums.txt
+
+      - name: Configure Aliyun CLI
+        env:
+          ALIYUN_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ALIYUN_ACCESS_KEY_ID}" ] || [ -z "${ALIYUN_ACCESS_KEY_SECRET}" ]; then
+            echo "::error::ALIYUN_OSS_ACCESS_KEY_ID / ALIYUN_OSS_ACCESS_KEY_SECRET are not configured"
+            exit 1
+          fi
+
+          curl -fsSL --retry 3 https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | sudo tar -xz -C /usr/local/bin
+          aliyun configure set \
+            --profile release \
+            --mode AK \
+            --region "${OSS_REGION}" \
+            --access-key-id "${ALIYUN_ACCESS_KEY_ID}" \
+            --access-key-secret "${ALIYUN_ACCESS_KEY_SECRET}"
+
+      - name: Upload release assets
+        run: |
+          set -euo pipefail
+
+          # The link to OSS is occasionally very slow (~11 KB/s, about 9 minutes per
+          # archive), so upload in parallel and keep the per-attempt timeout generous.
+          upload() {
+            local file="$1" base attempt start
+            base="$(basename "${file}")"
+            for attempt in 1 2; do
+              start="${SECONDS}"
+              if timeout 50m aliyun --profile release oss cp "${file}" \
+                "oss://${OSS_BUCKET}/agent-tracing/${RELEASE_TAG}/${base}" \
+                --region "${OSS_REGION}" \
+                --force \
+                --meta "Cache-Control:public, max-age=31536000, immutable" \
+                > "${RUNNER_TEMP}/${base}.log" 2>&1; then
+                echo "${base}: uploaded in $((SECONDS - start))s"
+                return 0
+              fi
+              echo "::warning::${base}: attempt ${attempt} failed after $((SECONDS - start))s"
+              tail -n 5 "${RUNNER_TEMP}/${base}.log"
+              sleep 5
+            done
+            return 1
+          }
+
+          pids=()
+          for f in dist/*.tar.gz dist/*.zip dist/checksums.txt; do
+            upload "${f}" &
+            pids+=("$!")
+          done
+
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "${pid}" || failed=1
+          done
+          if [ "${failed}" -ne 0 ]; then
+            echo "::error::Some assets failed to upload; latest.txt was not changed. Re-run this job to retry."
+            exit 1
+          fi
+
+      - name: Point latest.txt at this release
+        run: |
+          set -euo pipefail
+
+          # Never move latest.txt backwards when an older release is re-synced.
+          current="$(curl -fsSL --retry 3 "https://${CDN_DOMAIN}/agent-tracing/latest.txt" | tr -d '[:space:]')"
+          newest="$(printf '%s\n%s\n' "${current}" "${RELEASE_TAG}" | sort -V | tail -n 1)"
+          if [ "${newest}" != "${RELEASE_TAG}" ]; then
+            echo "::notice::latest.txt stays at ${current} (newer than ${RELEASE_TAG})"
+            exit 0
+          fi
+
+          printf '%s\n' "${RELEASE_TAG}" > latest.txt
+          aliyun --profile release oss cp latest.txt "oss://${OSS_BUCKET}/agent-tracing/latest.txt" \
+            --region "${OSS_REGION}" \
+            --force \
+            --meta "Cache-Control:public, max-age=60#Content-Type:text/plain; charset=utf-8"
+          aliyun --profile release cdn RefreshObjectCaches \
+            --ObjectType File \
+            --ObjectPath "https://${CDN_DOMAIN}/agent-tracing/latest.txt"
