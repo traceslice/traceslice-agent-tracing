@@ -1,0 +1,10 @@
+{
+  "name": "traceslice-dsh-plugin",
+  "version": "0.1.0",
+  "description": "TraceSlice OpenTelemetry GenAI tracing plugin for DeepSeek Harness (dsh)",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  }
+}

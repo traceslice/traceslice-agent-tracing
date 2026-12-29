@@ -1,0 +1,54 @@
+name: Sync Install Scripts to CDN
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/install.sh'
+      - 'scripts/install.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync Install Scripts to Aliyun OSS and CDN
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Upload install scripts and refresh CDN
+        if: ${{ env.ALIYUN_ACCESS_KEY_ID != '' && env.ALIYUN_ACCESS_KEY_SECRET != '' }}
+        env:
+          ALIYUN_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: traceslice-releases
+          OSS_REGION: cn-hangzhou
+          CDN_DOMAIN: dl.traceslice.com
+        run: |
+          set -euo pipefail
+
+          curl -fsSL https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | sudo tar -xz -C /usr/local/bin
+          aliyun configure set \
+            --profile release \
+            --mode AK \
+            --region "${OSS_REGION}" \
+            --access-key-id "${ALIYUN_ACCESS_KEY_ID}" \
+            --access-key-secret "${ALIYUN_ACCESS_KEY_SECRET}"
+
+          aliyun --profile release oss cp scripts/install.sh "oss://${OSS_BUCKET}/install.sh" \
+            --region "${OSS_REGION}" \
+            --force \
+            --meta "Cache-Control:public, max-age=300#Content-Type:text/plain; charset=utf-8"
+
+          aliyun --profile release oss cp scripts/install.ps1 "oss://${OSS_BUCKET}/install.ps1" \
+            --region "${OSS_REGION}" \
+            --force \
+            --meta "Cache-Control:public, max-age=300#Content-Type:text/plain; charset=utf-8"
+
+          aliyun --profile release cdn RefreshObjectCaches \
+            --ObjectType File \
+            --ObjectPath "$(printf 'https://%s/install.sh\nhttps://%s/install.ps1' "${CDN_DOMAIN}" "${CDN_DOMAIN}")"
